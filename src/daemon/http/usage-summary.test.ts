@@ -269,6 +269,12 @@ describe("getUsageSummary", () => {
     // Same object reference means it was served from cache
     expect(summary1).toBe(summary2);
   });
+
+  it("does not mutate the caller's clientFilter array", async () => {
+    const clientFilter = ["client-2", "client-1"];
+    await getUsageSummary(driver, CLIENTS, TZ, clientFilter);
+    expect(clientFilter).toEqual(["client-2", "client-1"]);
+  });
 });
 
 describe("parseTimeWindow", () => {
