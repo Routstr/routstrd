@@ -29,6 +29,13 @@ import { recoverParkedTokens } from "../wallet/parked-tokens";
 import { getClientsFromStore } from "../../utils/clients";
 import { getUsageSummary, parseTimeWindow } from "./usage-summary";
 import { applyDefaultOutputTokenLimit } from "./request-body";
+import {
+  declaredBodyBytes,
+  isRequestBodyTooLarge,
+  RequestBodyTooLargeError,
+  resolveMaxRequestBytes,
+  sendRequestBodyTooLarge,
+} from "./request-body-limit";
 import { collapseDuplicatedV1, ensureV1Prefix } from "./request-path";
 import {
   buildCooldownsOutput,
@@ -128,16 +135,38 @@ function generateApiKey(): string {
   return `sk-${bytes.toString("hex")}`;
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  // The declared length is checked before a byte is buffered, so an oversized
+  // upload is refused without reading it. Chunked uploads declare no length,
+  // so the same cap is enforced per chunk below.
+  const declared = declaredBodyBytes(req);
+  if (declared !== undefined && declared > maxBytes) {
+    throw new RequestBodyTooLargeError(maxBytes);
+  }
+
   return new Promise((resolve, reject) => {
     let data = "";
+    let received = 0;
     const cleanup = () => {
       req.removeListener("data", onData);
       req.removeListener("end", onEnd);
       req.removeListener("error", onError);
       req.removeListener("aborted", onAborted);
     };
-    const onData = (chunk: Buffer | string) => { data += chunk.toString(); };
+    const onData = (chunk: Buffer | string) => {
+      // Count wire bytes, not the decoded string length: a multi-byte character
+      // spans several bytes, and the node's cap counts bytes.
+      received += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+      if (received > maxBytes) {
+        cleanup();
+        // Stop reading rather than buffer the rest: the caller is refused, so
+        // the remaining bytes are dead weight on this connection's memory.
+        req.pause();
+        reject(new RequestBodyTooLargeError(maxBytes));
+        return;
+      }
+      data += chunk.toString();
+    };
     const onEnd = () => { cleanup(); resolve(data); };
     const onError = (error: Error) => { cleanup(); reject(error); };
     const onAborted = () => onError(new Error("Request aborted."));
@@ -151,8 +180,9 @@ async function readBody(req: IncomingMessage): Promise<string> {
 
 async function readJsonBody(
   req: IncomingMessage,
+  maxBytes: number,
 ): Promise<Record<string, unknown>> {
-  const bodyText = await readBody(req);
+  const bodyText = await readBody(req, maxBytes);
   if (!bodyText) {
     return {};
   }
@@ -226,7 +256,23 @@ function respondWithError(
     return;
   }
 
+  if (isRequestBodyTooLarge(error)) {
+    sendRequestBodyTooLarge(res, error);
+    return;
+  }
+
   sendJson(res, fallbackStatus, { error: toErrorMessage(error) });
+}
+
+/** The 500 answer for a route that reported failures as a plain string. */
+function respondRouteFailure(res: ServerResponse, error: unknown): void {
+  if (isRequestBodyTooLarge(error)) {
+    sendRequestBodyTooLarge(res, error);
+    return;
+  }
+
+  res.writeHead(500, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: String(error) }));
 }
 
 async function respond(
@@ -568,6 +614,12 @@ export function createDaemonRequestHandler(deps: {
    */
   maxTokens: number;
   /**
+   * Largest request body the ingress will buffer, in bytes. Defaults to
+   * 20 MiB to match routstr-core's `max_request_body_bytes`; see
+   * request-body-limit.ts for why the ingress enforces it too.
+   */
+  maxRequestBytes?: number;
+  /**
    * SDK automatic DeepSeek V4.1 Flash model-path selection, as of daemon
    * startup. The running value lives in the handler's `settings` holder, so
    * `POST /settings/auto-model-path` applies without a restart.
@@ -598,6 +650,9 @@ export function createDaemonRequestHandler(deps: {
   // routeRequests below), so persisting a new value applies it to the next
   // request — unlike `mode`, which stays startup-only in `deps`.
   const settings = { autoModelPath: deps.autoModelPath === true };
+  // Resolved once: the cap is startup configuration, and re-parsing it per
+  // request would only add work to the hot path.
+  const maxRequestBytes = resolveMaxRequestBytes(deps.maxRequestBytes);
 
   return async function handler(req: IncomingMessage, res: ServerResponse) {
     const host = req.headers.host || "localhost";
@@ -635,6 +690,27 @@ export function createDaemonRequestHandler(deps: {
       res.writeHead(405, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Only POST is supported." }));
       return;
+    }
+
+    // Refuse an oversized upload before any route work: a declared length over
+    // the cap needs no routing decision, lifecycle row, or payment to reject.
+    // Every route is covered — wallet/admin bodies are as large as the caller
+    // chooses. A chunked upload declares nothing and is caught per chunk in
+    // readBody instead.
+    //
+    // This runs before the content-type check below: a refused upload is left
+    // unread by design, so answering 413 (which closes the connection) is the
+    // cheaper verdict for a known-oversized body than 415, which holds the
+    // unread body on an open keep-alive connection.
+    if (req.method === "POST") {
+      const declared = declaredBodyBytes(req);
+      if (declared !== undefined && declared > maxRequestBytes) {
+        logger.warn(
+          `[daemon] Rejecting ${req.url ?? "request"}: declared body of ${declared} bytes exceeds the ${maxRequestBytes} byte limit`,
+        );
+        sendRequestBodyTooLarge(res, new RequestBodyTooLargeError(maxRequestBytes));
+        return;
+      }
     }
 
     if (
@@ -689,7 +765,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/unlock") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const passphrase = getRequiredStringField(body, "passphrase");
         const message = await deps.walletClient.unlock(passphrase);
         const state = await deps.walletClient.getStatus();
@@ -718,7 +794,7 @@ export function createDaemonRequestHandler(deps: {
         if (!deps.walletClient.sweepOfflineSends) {
           throw new WalletHttpError(501, "Offline sweeps are not supported by this wallet client.");
         }
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (body.minAgeMs !== undefined &&
             (typeof body.minAgeMs !== "number" || !Number.isSafeInteger(body.minAgeMs) || body.minAgeMs < 0)) {
           throw new WalletHttpError(400, "'minAgeMs' must be a non-negative safe integer.");
@@ -755,7 +831,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (Object.hasOwn(body, "includeOffline")) {
           throw new WalletHttpError(400, "Cleanup never reclaims offline sends; use /wallet/sweep-offline with explicit confirmation.");
         }
@@ -782,7 +858,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (
           body.timeoutMs !== undefined &&
           (typeof body.timeoutMs !== "number" ||
@@ -813,7 +889,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const operationIds = optionalStringArrayField(body, "operationIds");
         if (body.includeFailed === true && !operationIds?.length) {
           throw new WalletHttpError(
@@ -856,7 +932,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/receive/cashu") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const token = getRequiredStringField(body, "token");
         return {
           output: await receiveCashuToken(deps.walletClient, token),
@@ -867,7 +943,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/receive/bolt11") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const mintUrl = optionalStringField(body, "mintUrl");
         const { invoice, operationId } = await deps.walletClient.receiveBolt11(
@@ -892,7 +968,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/send/cashu") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const mintUrl = optionalStringField(body, "mintUrl");
         if (body.offline !== undefined && typeof body.offline !== "boolean") {
@@ -942,7 +1018,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/send/bolt11") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const invoice = getRequiredStringField(body, "invoice");
         const mintUrl = optionalStringField(body, "mintUrl");
         const message = await deps.walletClient.sendBolt11(invoice, mintUrl);
@@ -970,7 +1046,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const message = await deps.walletClient.addMint(mintUrl);
         return { output: { message, url: mintUrl } };
@@ -980,7 +1056,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints/info") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const info = await deps.walletClient.getMintInfo(mintUrl);
         return { output: { url: mintUrl, info } };
@@ -998,7 +1074,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints/default") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const message = await deps.walletClient.setDefaultMint(mintUrl);
         return { output: { message, url: mintUrl } };
@@ -1058,7 +1134,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/npc/username") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const username = getRequiredStringField(body, "username");
         const confirm = body.confirm === true;
         const result = await deps.walletClient.setNpcUsername(username, confirm);
@@ -1117,7 +1193,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/connect") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const connectionString = getRequiredStringField(body, "connectionString");
 
         // Reload config and set NWC connection
@@ -1164,7 +1240,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/fund") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const result = await deps.walletAdapter.fundFromNWC(amount);
         if (!result.success) {
@@ -1187,7 +1263,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/auto-refill") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const enabled = body.enabled === true || body.enabled === "true";
 
         const config = await loadDaemonConfig();
@@ -1240,7 +1316,7 @@ export function createDaemonRequestHandler(deps: {
     // The job re-reads this on every tick, so no daemon restart is needed.
     if (req.method === "POST" && url.pathname === "/settings/auto-refresh") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const enabled = body.enabled === true || body.enabled === "true";
 
         const config = await loadDaemonConfig();
@@ -1278,7 +1354,7 @@ export function createDaemonRequestHandler(deps: {
 
       if (req.method === "POST") {
         await respond(res, async () => {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, maxRequestBytes);
           const enabled = body.enabled;
           // An explicit setting must not be guessable: a typo'd payload would
           // otherwise silently disable routing behaviour and answer 200.
@@ -1406,7 +1482,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/refund") {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "mintUrl");
 
         // Parked refund tokens are not in the store's pending buckets, so
@@ -1453,7 +1529,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/refund/xcashu") {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "mintUrl");
 
         // Same reasoning as POST /refund: parked refund tokens are not xcashu
@@ -1576,7 +1652,7 @@ export function createDaemonRequestHandler(deps: {
           baseUrl = url.searchParams.get("baseUrl") || undefined;
           mintUrl = url.searchParams.get("mintUrl") || undefined;
         } else {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, maxRequestBytes);
           baseUrl = getRequiredStringField(body, "baseUrl");
           mintUrl = body.mintUrl as string | undefined;
         }
@@ -1664,7 +1740,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/providers/disable") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
         const labels = (body.labels as string[] | undefined)
@@ -1801,15 +1877,14 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/providers/enable") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
         // Numeric targets are provider indices; everything else is a kind-38425
@@ -1957,15 +2032,14 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/providers/nostr-sync") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
 
@@ -2073,8 +2147,7 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
       return;
     }
@@ -2109,7 +2182,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/clients/add") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const name = body.name as string | undefined;
         const explicitId = body.id as string | undefined;
@@ -2212,7 +2285,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/clients/delete") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const id = body.id as string | undefined;
 
@@ -2599,8 +2672,17 @@ export function createDaemonRequestHandler(deps: {
 
     let requestBody: unknown = {};
     try {
-      requestBody = await readJsonBody(req);
+      requestBody = await readJsonBody(req, maxRequestBytes);
     } catch (error) {
+      // A chunked upload declares no length, so an oversized one is only
+      // detectable here — after the lifecycle row exists. Finish it as the
+      // 413 it is rather than the 400 path below, which would mislabel a
+      // size refusal as malformed JSON.
+      if (isRequestBodyTooLarge(error)) {
+        await finishLocal(413, error.message);
+        if (!res.destroyed) sendRequestBodyTooLarge(res, error);
+        return;
+      }
       await finishLocal(400, "Invalid JSON body.");
       if (res.destroyed) return;
       sendJson(res, 400, {

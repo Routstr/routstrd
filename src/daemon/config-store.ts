@@ -15,6 +15,7 @@ import {
   type RoutstrdConfig,
 } from "../utils/config";
 import { logger } from "../utils/logger";
+import { parseMaxRequestBytes } from "./http/request-body-limit";
 
 export const REQUESTS_DIR = `${CONFIG_DIR}/requests`;
 
@@ -73,11 +74,33 @@ function repairConfigPermissions(): void {
  * Environment-variable overrides take precedence over config.json so operators
  * can set values via Cloudron/docker env (e.g. ROUTSTRD_MODELS_PUBKEY) without
  * hand-editing the config file.
+ *
+ * Exported for tests: it is the only place the environment is read, and it must
+ * stay callable without touching disk — a test that happens to run after
+ * `utils/config` has been imported would otherwise write the real config file.
  */
-function envConfigOverrides(): Partial<RoutstrdConfig> {
+export function envConfigOverrides(): Partial<RoutstrdConfig> {
   const overrides: Partial<RoutstrdConfig> = {};
   if (process.env.ROUTSTRD_MODELS_PUBKEY) {
     overrides.routstrModelsPubkey = process.env.ROUTSTRD_MODELS_PUBKEY;
+  }
+  // A malformed byte cap must never disable the guard. The value is parsed with
+  // the same strict parser the daemon uses for its own setting (decimal digits
+  // only), so `ROUTSTRD_MAX_REQUEST_BYTES=20MB` cannot become a 20-byte cap that
+  // rejects everything. A malformed override is dropped rather than defaulted
+  // here: an override that cannot be read must leave the configured value
+  // untouched (`config.json` may hold a deliberate cap), so this only warns.
+  const rawMaxRequestBytes = process.env.ROUTSTRD_MAX_REQUEST_BYTES;
+  if (rawMaxRequestBytes !== undefined && rawMaxRequestBytes !== "") {
+    const parsed = parseMaxRequestBytes(rawMaxRequestBytes);
+    if (parsed.ok) {
+      overrides.maxRequestBytes = parsed.value;
+    } else {
+      logger.warn(
+        `Ignoring ROUTSTRD_MAX_REQUEST_BYTES: ${parsed.reason}. ` +
+          "Keeping the configured maxRequestBytes (or the default).",
+      );
+    }
   }
   return overrides;
 }

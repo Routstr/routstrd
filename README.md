@@ -523,6 +523,7 @@ replaces them wholesale.
 - `ROUTSTRD_WALLET_DIR` - Wallet data directory (default: `~/.routstrd/wallet`)
 - `ROUTSTRD_LOG_LEVEL` - Minimum level written to the daily log: `debug`, `info` (default), `warn` or `error`. See [docs/logging.md](docs/logging.md)
 - `ROUTSTRD_COCO_LOG_LEVEL` - Same, for the Cashu wallet-engine log (default: `debug`)
+- `ROUTSTRD_MAX_REQUEST_BYTES` - Largest request body the ingress buffers, in bytes (default: `20971520`, i.e. 20 MiB). Matches routstr-core's `max_request_body_bytes`: a larger body is refused locally with `413` instead of being forwarded to a node that would reject it. A plain decimal byte count is required - `20MB` or `1e6` is ignored with a warning rather than truncated into a tiny cap, leaving any `maxRequestBytes` in `config.json` in effect
 - `COCOD_DIR` - Legacy external cocod directory, used only for migration and exclusion (default: `~/.cocod`)
 
 ## Development

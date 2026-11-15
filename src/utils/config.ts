@@ -86,9 +86,24 @@ export interface RoutstrdConfig {
    * client's value as-is.
    */
   maxTokens?: number;
+  /**
+   * Largest request body the ingress will buffer, in bytes. Defaults to
+   * 20 MiB, matching routstr-core's `max_request_body_bytes`: a body over
+   * that cap is rejected by the node with a 413 before it is charged, so
+   * forwarding one only burns provider retries and reservations. Raise it
+   * only when every node this daemon routes to accepts the larger body.
+   */
+  maxRequestBytes?: number;
   /** Automatic update checks, startup prompts and notices. Defaults to true. */
   updateCheck?: boolean;
 }
+
+/**
+ * routstr-core's `max_request_body_bytes` default (20 MiB). Kept in sync with
+ * `settings.max_request_body_bytes` in routstr-core so the ingress rejects
+ * locally exactly what the nodes would reject upstream.
+ */
+export const DEFAULT_MAX_REQUEST_BYTES = 20 * 1024 * 1024;
 
 export const DEFAULT_CONFIG: RoutstrdConfig = {
   port: 8008,
@@ -98,4 +113,5 @@ export const DEFAULT_CONFIG: RoutstrdConfig = {
   autoModelPath: false,
   updateCheck: true,
   maxTokens: 64000,
+  maxRequestBytes: DEFAULT_MAX_REQUEST_BYTES,
 };
