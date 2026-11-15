@@ -9,6 +9,8 @@ import {
   MODEL_PATH_RANKING_BUDGET_MS,
   ProviderManager,
   modelPathPolicyFor,
+  parseModelPathWhitelist,
+  type ModelPathWhitelist,
   type MintDiscovery,
   type Model,
   type ModelProviderPrice,
@@ -829,12 +831,70 @@ export function createModelService(
     );
   };
 
+  /**
+   * The policy actually in force for one model, plus which tier supplied it.
+   *
+   * `local` means the node's own identity authored it (identity precedence),
+   * `nostr` means it came from the configured advertiser, `none` means there is
+   * no policy at all and requests route on plain provider-price order with no
+   * route pin. That distinction is the difference between "my list did nothing"
+   * and "there is no list yet".
+   */
+  const getModelPathPolicySource = (
+    modelId: string,
+  ): {
+    source: "local" | "nostr" | "none";
+    policy: ReturnType<typeof modelPathPolicyFor> | undefined;
+  } => {
+    const mappings = modelManager.getModelIdMappings();
+    const policy = modelPathPolicyFor(
+      modelId,
+      modelManager.getModelPathWhitelist(),
+      mappings,
+    );
+    if (!policy) return { source: "none", policy: undefined };
+    const identityPubkey = modelManager.getIdentityPubkey?.();
+    // Which tier supplied the policy is answered by looking up the same model
+    // key in each tier, not by inspecting a single "last accepted" event: the
+    // two tiers can hold policy for different models at the same time.
+    const local = identityPubkey
+      ? modelPathPolicyFor(
+          modelId,
+          modelManager.getLocalModelPathWhitelist(),
+          mappings,
+        )
+      : undefined;
+    return { source: local ? "local" : "nostr", policy };
+  };
+
+  /**
+   * Replace the node's own model-path whitelist.
+   *
+   * The document is parsed here first only to produce a useful error: the SDK
+   * repeats validation before signing, so nothing invalid reaches the store
+   * either way. An empty object clears the local tier, returning every model to
+   * the configured advertiser's policy.
+   */
+  const setLocalModelPaths = async (
+    models: ModelPathWhitelist,
+  ): Promise<ModelPathWhitelist> => {
+    if (Object.keys(models).length > 0) {
+      parseModelPathWhitelist(
+        JSON.stringify({ version: 1, models }),
+        modelManager.getModelIdMappings(),
+      );
+    }
+    return modelManager.setModelPathWhitelistFromIdentity(models);
+  };
+
   return {
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
     getModelProviders,
     getModelPaths,
+    getModelPathPolicySource,
+    setLocalModelPaths,
     refreshProvidersAndModels,
   };
 }

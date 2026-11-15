@@ -55,6 +55,7 @@ import { createWalletAdapter } from "./wallet";
 import type { AutoRefillConfig } from "./wallet/auto-refill";
 import { recoverParkedTokens } from "./wallet/parked-tokens";
 import { createModelService } from "./models";
+import { resolveDaemonIdentity } from "./identity";
 import { createDaemonRequestHandler } from "./http";
 import { FileRequestResponseLogSink } from "./request-response-log-sink";
 import { formatModelRefreshSummary, refreshModelsAndIntegrations } from "../integrations";
@@ -130,12 +131,18 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const discoveryAdapter = await createShardedDiscoveryAdapter({ driver: sqliteDriver });
   const storageAdapter = createStorageAdapterFromStore(store);
   startupProgress("Routstr databases ready.");
+  // The node's own identity, when it has one. Discovery policy authored by it
+  // outranks the advertiser's (SDK identity precedence), which is what makes a
+  // local model-path whitelist possible without a second config mechanism.
+  const identity = resolveDaemonIdentity(config);
   const modelManager = new ModelManager(discoveryAdapter, {
     logger: daemonSdkLogger,
     eventStoreDbPath: `${CONFIG_DIR}/events.db`,
     routstrPubkey: config.routstrPubkey,
     routstrModelsPubkey: config.routstrModelsPubkey,
     nostrRelays: config.relays,
+    identityPubkey: identity?.pubkey,
+    identitySigner: identity?.sign,
   });
   // Create shared ProviderManager for consistent failure tracking across all requests
   const providerManager = new ProviderManager(discoveryAdapter, store, daemonSdkLogger);

@@ -110,6 +110,12 @@ type DaemonDeps = {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier (local identity / configured author / none) supplies a model's policy. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "none"; policy?: unknown };
+  /** Replace the node's own model-path whitelist; `{}` clears it. */
+  setLocalModelPaths?: (models: Record<string, unknown>) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: ClientMode;
   /** Nostr hex pubkey for routstr review/audit events (kind 38425). */
@@ -640,6 +646,12 @@ export function createDaemonRequestHandler(deps: {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier (local identity / configured author / none) supplies a model's policy. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "none"; policy?: unknown };
+  /** Replace the node's own model-path whitelist; `{}` clears it. */
+  setLocalModelPaths?: (models: Record<string, unknown>) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1450,6 +1462,69 @@ export function createDaemonRequestHandler(deps: {
               message: `Auto model path ${enabled ? "enabled" : "disabled"}.`,
               autoModelPath: settings.autoModelPath,
               configured: enabled,
+            },
+          };
+        });
+        return;
+      }
+    }
+
+    // ── Local (identity-authored) model-path whitelist ────────────────
+    // Mirrors `providers enable|disable|nostr-sync`: the local tier is the
+    // operator's intent, the configured author's policy is the default. The
+    // GET view always reports the *effective* tier so "my list did nothing"
+    // and "there is no list" stay distinguishable.
+    if (url.pathname === "/model-paths/policy") {
+      if (req.method === "GET") {
+        await respond(res, async () => {
+          const modelId = url.searchParams.get("model");
+          if (!modelId) throw new WalletHttpError(400, "'model' is required.");
+          if (!deps.getModelPathPolicySource) {
+            throw new WalletHttpError(501, "This daemon does not support policy inspection.");
+          }
+          const { source, policy } = deps.getModelPathPolicySource(modelId);
+          return {
+            output: {
+              model: modelId,
+              source,
+              local: source === "local",
+              policy: policy ?? null,
+              identityConfigured: Boolean(
+                (deps.modelManager as any).getIdentityPubkey?.(),
+              ),
+            },
+          };
+        });
+        return;
+      }
+
+      if (req.method === "POST") {
+        await respond(res, async () => {
+          const body = await readJsonBody(req, maxRequestBytes);
+          const models = body.models;
+          // An explicit write must not be guessable: a typo'd payload would
+          // otherwise silently clear every local override.
+          if (models === null || typeof models !== "object" || Array.isArray(models)) {
+            throw new WalletHttpError(400, "'models' must be an object.");
+          }
+          if (!deps.setLocalModelPaths) {
+            throw new WalletHttpError(501, "This daemon does not support local model paths.");
+          }
+          if (!(deps.modelManager as any).getIdentityPubkey?.()) {
+            throw new WalletHttpError(
+              409,
+              "No identity configured: set an nsec to author a local model-path whitelist.",
+            );
+          }
+          const applied = await deps.setLocalModelPaths(
+            models as Record<string, unknown>,
+          );
+          return {
+            output: {
+              message: Object.keys(models).length === 0
+                ? "Local model paths cleared; the configured author's policy applies again."
+                : "Local model paths saved.",
+              models: applied,
             },
           };
         });
