@@ -136,6 +136,20 @@ The routing semantics from rev 1 §0 still hold and are worth re-reading:
 - a whitelisted route only yields a candidate if the node advertises it **and** publishes usable
   `sats_pricing`.
 
+### Agreed scope: none of the three needs an SDK change
+
+These were listed in rev 1 as "would require SDK changes". All three are now **decided: keep current
+behaviour**.
+
+| Question | Decision | Consequence |
+| --- | --- | --- |
+| Strict ordering — *try these in my order* | **Out of scope.** Cost ordering stays. | `policy.routes` order remains a within-node tiebreak only. A local list selects *which* routes are eligible, never their rank. Do not advertise ordering as a feature. |
+| Fail-closed on an empty ranking | **Intended behaviour**, not a gap. | Degrading to unpinned price routing is correct; there is nothing to fix and no strict mode to add. |
+| Routes without advertised `sats_pricing` | **Out of scope.** Only nodes that advertise sats pricing are used. | The `hasUsableTokenRates` filter at `ProviderManager.ts:1755` stays load-bearing and stays untouched. A route the node prices with something other than sats cannot be pinned, by design. |
+
+Net effect: **the SDK change is limited to author precedence**, which is what shipped. No
+`ProviderManager` policy mode, no router fallback change, no advertised-pricing relaxation.
+
 ## 5. Traps
 
 1. **`verifyEvent` on every store read.** A hand-written row, or a `finalizeEvent` with the wrong
@@ -162,25 +176,28 @@ The routing semantics from rev 1 §0 still hold and are worth re-reading:
 ## 6. CLI surface (unchanged intent, event-backed)
 
 ```bash
-rout model-paths show   -m <id>     # effective policy + which tier supplied each model
-rout model-paths add    -m <id> --route <url> [--endpoint <tag>]
-rout model-paths rm     -m <id> --route <url> [--endpoint <tag>]
-rout model-paths nodes  -m <id> --node <url>
-rout model-paths publish            # optional: broadcast our 38427 to relays
-rout model-paths nostr-sync [<model> ...]   # delete our event → external policy applies again
+routstrd model-paths show <model>             # which tier applies, and the policy itself
+routstrd model-paths set <model> --routes '<json>' [--nodes '<urls>']
+routstrd model-paths nostr-sync               # delete our event → configured policy applies again
 ```
 
-and `rout models -m <id> --paths` grows one line:
-`(policy: local identity)` / `(policy: nostr)` / `(no policy; routing is unpinned price order)`.
+and `routstrd models -m <id> --paths` prints the tier before the candidate table:
+`Policy: your identity` / `Policy: Nostr (configured author)` / `Policy: none`.
+
+`set` replaces the whole local document per call rather than doing per-route add/rm. With per-model
+document precedence (see §3), a per-route mutation command would have to read the effective
+policy, subtract one route, and rewrite the local document — which silently promotes the
+advertiser's other routes into your local tier. Replacing the document keeps "this model follows my
+list" true.
 
 ## 7. Sequencing
 
-1. SDK: `identityPubkey` + widened predicates + store/relay filter split. Tests:
-   self event accepted, external still accepted, unknown author still rejected, pruning keeps both.
-2. SDK: ordering policy + per-key merge for 38427/38426, union for 38423.
-3. SDK: `identitySigner` + `setLocalModelPathPolicy`; routstrd wires the nsec.
-4. routstrd: CLI + policy-source line in `--paths`.
-5. Only then consider 38423, and keep 38425 out of it.
+1. ~~SDK: `identityPubkey` + widened predicates + store/relay filter split~~ — done.
+2. ~~SDK: ordering policy + per-key merge for 38427/38426, union for 38423~~ — ordering **descoped**
+   (cost order stays); per-tier document selection + 38423 union shipped.
+3. ~~SDK: `identitySigner` + local write~~ — done (`setModelPathWhitelistFromIdentity`).
+4. ~~routstrd: CLI + policy-source line in `--paths`~~ — done.
+5. 38423 has no CLI surface yet; leave until the 38427 path proves itself.
 
 ---
 
