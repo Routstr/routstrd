@@ -1,3 +1,4 @@
+import { imageCount } from "../../utils/usage-display.ts";
 import { CLIENT_COLORS, COLORS, MODEL_COLORS, WINDOW_LABELS, WINDOW_ORDER, tabShowsWindowBarInChrome } from "./constants.ts";
 import type { Tab } from "./types.ts";
 import {
@@ -796,17 +797,26 @@ export function tokenSegments(entry: {
 }
 
 /**
- * The OUT cell of a Recent row. Image endpoints bill per image and report no
- * tokens, so a row with images and no output tokens shows the image count
- * (`outputImages`, from the node's `X-Routstr-Image-Count`) instead of `0`.
+ * The OUT cell of a Recent row.
+ *
+ * Image endpoints report no tokens but do report an image count, so a row is
+ * drawn as `<tokens>`, `<n> img`, or `<tokens> + <n> img`. Images are a
+ * separate unit and never a substitute for completion tokens: a JSON image
+ * reply (OpenRouter dialect) reports both `completion_tokens` and an image
+ * count, and dropping either one misstates what the request produced.
+ *
+ * A row with no images, including one from an SDK that does not record them,
+ * renders exactly as before.
  */
 export function formatOutput(
   segments: Pick<TokenSegments, "output">,
   outputImages: number | undefined,
 ): string {
-  const images = outputImages ?? 0;
-  if (segments.output === 0 && images > 0) return `${formatNumber(images)} img`;
-  return formatNumber(segments.output);
+  const tokens = formatNumber(segments.output);
+  const images = imageCount(outputImages);
+  if (images === 0) return tokens;
+  const imageText = `${formatNumber(images)} img`;
+  return segments.output > 0 ? `${tokens} + ${imageText}` : imageText;
 }
 
 /** One coloured slice of a {@link renderStackedBar}. */
@@ -913,8 +923,8 @@ export function renderRequestTable(recentEntries: RequestTableEntry[], width: nu
   // column and OUT to the right, so both halves need the widest value on show.
   const tokenRows = recentEntries.map((entry) => tokenSegments({ ...entry, promptTokens: entry.promptTokens ?? undefined, completionTokens: entry.completionTokens ?? undefined }));
   const inputTexts = tokenRows.map((row, i) => recentEntries[i]!.promptTokens === null ? "—" : formatNumber(row.input));
-  // `outputImages` arrives with SDK versions that persist the node's
-  // X-Routstr-Image-Count; older entries simply lack it.
+  // `outputImages` only arrives from SDK versions that persist the node's
+  // X-Routstr-Image-Count; older entries simply lack it and render as tokens.
   const outputTexts = tokenRows.map((row, i) =>
     recentEntries[i]!.completionTokens === null
       ? "—"

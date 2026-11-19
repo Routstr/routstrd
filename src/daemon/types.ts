@@ -8,6 +8,8 @@ export type ExposedModel = {
 export type UsageData = {
   promptTokens: number;
   completionTokens: number;
+  /** Image count reported by SDK 0.5.2+; absent for token-only/older entries. */
+  outputImages?: number;
   totalTokens: number;
   cost: number;
   satsCost: number;
