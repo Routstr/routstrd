@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { generateSecretKey, nip19 } from "nostr-tools";
@@ -1038,5 +1038,275 @@ describe("providers TEE commands", () => {
     expect(result.stdout).toContain("TEE: required (1 pinned)");
     expect(result.stdout).toContain(`${pinned} [TEE pin]`);
     expect(result.stdout).toContain(`${unpinned} [TEE-ineligible]`);
+  });
+});
+
+// --- routstrd image -------------------------------------------------------
+//
+// The image models live behind POST /v1/images/generations and are absent from
+// the curated /v1/models list, so these tests pin both halves of that contract:
+// the command reads GET /models?all=true for the catalogue, and the request it
+// sends is an images-API body rather than a chat body.
+
+const IMAGE_CATALOG = {
+  models: [
+    {
+      id: "z-image-turbo",
+      architecture: { input_modalities: ["text"], output_modalities: ["image"] },
+      sats_pricing: { image_output: 18.616 },
+      image_pricing: { resolutions: [] },
+      enabled: true,
+    },
+    {
+      id: "kling-v4-text-to-image",
+      architecture: { input_modalities: ["text"], output_modalities: ["image"] },
+      sats_pricing: { image_output: 223.396 },
+      image_pricing: { resolutions: ["2K", "4K"], default_resolution: "2K" },
+      enabled: true,
+    },
+    {
+      id: "gpt-5.4-image-2",
+      architecture: {
+        input_modalities: ["text", "image"],
+        output_modalities: ["text", "image"],
+      },
+      sats_pricing: { image_output: 1 },
+      enabled: true,
+    },
+  ],
+};
+
+/** Settled usage rows, stamped when asked so they always post-date the request. */
+function imageUsage(modelId: string) {
+  return {
+    output: [
+      {
+        timestamp: Date.now(),
+        modelId,
+        baseUrl: "https://routstr.example/",
+        satsCost: 18.616,
+        requestId: "req-image-1",
+      },
+    ],
+  };
+}
+
+/**
+ * Routes the image command uses, off a fake provider-facing proxy. The usage row
+ * names whichever model the request just called, so the cost lookup settles on
+ * the first poll instead of waiting out its retries.
+ */
+function imageProxy(
+  images: unknown[] = [{ b64_json: Buffer.from("fake-png-bytes").toString("base64") }],
+) {
+  let lastModel = "z-image-turbo";
+  return (request: ProxyRequest) => {
+    switch (request.path) {
+      case "/models":
+        return Response.json({ output: IMAGE_CATALOG });
+      case "/v1/images/generations":
+        lastModel = (request.body as { model?: string } | undefined)?.model ?? lastModel;
+        return Response.json({ created: 1, data: images });
+      case "/usage":
+        return Response.json(imageUsage(lastModel));
+      case "/clients":
+        return Response.json({
+          output: { clients: [{ id: "pi-agent", name: "Pi Agent", apiKey: "sk-test-key" }] },
+        });
+      default:
+        return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+    }
+  };
+}
+
+describe("routstrd image", () => {
+  test("picks the cheapest prompt-only model and writes the image", async () => {
+    const dir = makeTempDir();
+    const target = join(dir, "apple.png");
+    const result = await runAgainstProxy(
+      ["image", "a red apple", "-o", target, "--json"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const summary = JSON.parse(result.stdout);
+    // A chat model that also emits images is not an images-API model, and the
+    // cheap edit-style rows cannot be driven by a prompt alone.
+    expect(summary.model).toBe("z-image-turbo");
+    expect(summary.prompt).toBe("a red apple");
+    expect(summary.count).toBe(1);
+    expect(summary.images).toEqual([{ path: target, bytes: 14, format: "png" }]);
+    expect(summary.sats).toBe(18.616);
+    expect(summary.provider).toBe("https://routstr.example/");
+
+    expect(readFileSync(target).toString()).toBe("fake-png-bytes");
+
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toEqual({ model: "z-image-turbo", prompt: "a red apple" });
+    // No client key by default: the daemon wallet pays, not a client balance.
+    expect(request?.headers.has("authorization")).toBe(false);
+  });
+
+  test("sends the model flags, pin, and client key it was given", async () => {
+    const dir = makeTempDir();
+    const bytes = Buffer.from("second-fake-image").toString("base64");
+    const result = await runAgainstProxy(
+      [
+        "image",
+        "a cat",
+        "-m",
+        "kling-v4-text-to-image",
+        "-n",
+        "2",
+        "-s",
+        "2K",
+        "-r",
+        "16:9",
+        "--format",
+        "webp",
+        "--provider",
+        "https://routstr.otrta.me/",
+        "--client",
+        "pi-agent",
+        "-o",
+        `${dir}/`,
+      ],
+      imageProxy([{ b64_json: bytes }, { b64_json: bytes }]),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toEqual({
+      model: "kling-v4-text-to-image",
+      prompt: "a cat",
+      n: 2,
+      size: "2K",
+      aspect_ratio: "16:9",
+      output_format: "webp",
+    });
+    expect(request?.headers.get("x-routstr-provider")).toBe("https://routstr.otrta.me/");
+    expect(request?.headers.get("authorization")).toBe("Bearer sk-test-key");
+
+    const written = readdirSync(dir).filter((name) => name.endsWith(".webp")).sort();
+    expect(written).toHaveLength(2);
+    expect(written[0]).toMatch(/^rout-image-\d{8}-\d{6}-1\.webp$/);
+    expect(written[1]).toMatch(/-2\.webp$/);
+    expect(result.stdout).toContain("Generated 2 images with kling-v4-text-to-image");
+  });
+
+  test("retries once without decorations the upstream rejects", async () => {
+    const dir = makeTempDir();
+    // Venice's images schema rejects `aspect_ratio` with a 400 while accepting
+    // `size`, so the second attempt is the one that produces an image.
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-r", "16:9", "-o", join(dir, "cat.png")],
+      (request) => {
+        if (request.path === "/models") return Response.json({ output: IMAGE_CATALOG });
+        if (request.path === "/usage") return Response.json(imageUsage("z-image-turbo"));
+        if (request.path === "/v1/images/generations") {
+          const body = request.body as Record<string, unknown>;
+          if (body.aspect_ratio !== undefined) {
+            return Response.json(
+              { error: "Upstream returned HTTP 400" },
+              { status: 400 },
+            );
+          }
+          return Response.json({
+            created: 1,
+            data: [{ b64_json: Buffer.from("fake-png-bytes").toString("base64") }],
+          });
+        }
+        return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+      },
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("rejected aspect_ratio");
+    const attempts = result.requests.filter(
+      (request) => request.path === "/v1/images/generations",
+    );
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]?.body).toHaveProperty("aspect_ratio", "16:9");
+    expect(attempts[1]?.body).not.toHaveProperty("aspect_ratio");
+    expect(readFileSync(join(dir, "cat.png")).toString()).toBe("fake-png-bytes");
+  });
+
+  test("does not retry a prompt-only request", async () => {
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(makeTempDir(), "cat.png")],
+      (request) => {
+        if (request.path === "/models") return Response.json({ output: IMAGE_CATALOG });
+        if (request.path === "/v1/images/generations") {
+          return Response.json({ error: "Upstream refused" }, { status: 400 });
+        }
+        return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+      },
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("Upstream refused");
+    expect(
+      result.requests.filter((request) => request.path === "/v1/images/generations"),
+    ).toHaveLength(1);
+  });
+
+  test("writes the raw bytes to stdout with -o -", async () => {
+    const result = await runAgainstProxy(["image", "a dot", "-o", "-"], imageProxy());
+
+    expect(result.exitCode).toBe(0);
+    // Nothing but the image may reach stdout: the summary moves to stderr.
+    expect(result.stdout).toBe("fake-png-bytes");
+    expect(result.stderr).toContain("Generated 1 image with z-image-turbo");
+    expect(result.stderr).toContain("Cost: 18.616 sats");
+  });
+
+  test("prints the nested proxy error instead of [object Object]", async () => {
+    const result = await runAgainstProxy(["image", "x", "-m", "kling-v4-text-to-image", "-o", join(makeTempDir(), "x.png")], () =>
+      Response.json(
+        {
+          error: {
+            type: "all_providers_failed",
+            message: "Model 'kling-v4-text-to-image' requires the images API",
+            errors: [],
+          },
+        },
+        { status: 400 },
+      ),
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("requires the images API");
+    expect(result.stderr).not.toContain("[object Object]");
+  });
+
+  test("lists image models without spending sats", async () => {
+    const result = await runAgainstProxy(["image", "--list"], imageProxy());
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("2 image models in the provider catalogue");
+    expect(result.stdout).toContain("z-image-turbo");
+    expect(result.stdout).toContain("kling-v4-text-to-image");
+    expect(result.stdout).toContain("2K, 4K");
+    // The chat model that also returns images is not an images-API model.
+    expect(result.stdout).not.toContain("gpt-5.4-image-2");
+    expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
+  });
+
+  test("refuses a missing prompt before spending sats", async () => {
+    const result = await runAgainstProxy(["image"], imageProxy());
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("A prompt is required");
+    expect(result.requests).toEqual([]);
+  });
+
+  test("warns about a resolution the model does not advertise", async () => {
+    const result = await runAgainstProxy(
+      ["image", "x", "-m", "kling-v4-text-to-image", "-s", "1K", "-o", "-"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("advertises 2K, 4K — '1K' may be rejected upstream");
   });
 });

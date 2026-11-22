@@ -179,6 +179,96 @@ status output points that out when the file and the running daemon disagree.
 Works the same against a remote node: the daemon that owns the `config.json` is
 the one that persists the change, and it applies it without a restart.
 
+### `routstrd image <prompt...>`
+
+Generate an image with an image model (Kling, Seedream, Recraft, Qwen-Image, …)
+through the daemon, and write the bytes to disk. `routstrd image --list` shows
+what is available.
+
+Image models are not chat models. They are served by the provider nodes'
+`POST /v1/images/generations`, and a chat request to one is answered
+`400 Model '<id>' requires the images API`. They are also absent from the
+daemon's `/v1/models` list (the curated routstr21 set) even though they route,
+so the catalogue here is `GET /models?all=true` — the same provider inventory
+`routstrd models --all` prints.
+
+| Option | Default | Description |
+|--------|---------|-------------|
+| `-m, --model <id>` | cheapest prompt-only model | Image model to call |
+| `-n, --count <number>` | 1 | Images to generate (max 10; `n` is sent only above 1) |
+| `-s, --size <spec>` | model default | `1024x1024` (pixels) or `1K`/`2K`/`4K` (tier); always sent as `size` |
+| `-r, --ratio <ratio>` | model default | Aspect ratio such as `16:9`, sent as `aspect_ratio` |
+| `-o, --output <path>` | `rout-image-<timestamp>.png` | File, directory, or `-` for the raw bytes on stdout |
+| `--format <format>` | from `--output`, else `png` | `png`, `jpeg`, or `webp`; sent as `output_format` only when given |
+| `--client <name-or-key>` | none | Attribute usage to a client (id, name, or `sk-` key) |
+| `--provider <url>` | auto | Pin one provider node for this request |
+| `--list` | false | List image models with sats per image, then exit |
+| `--json` | false | Print a JSON summary (including the body actually sent) instead of text |
+
+The default model is the cheapest `text->image` entry in the catalogue. Edit
+models (`text+image->image`) are never the default — a prompt alone cannot drive
+them — and chat models that merely emit images (`gpt-5.4-image-2`) are excluded
+from `--list` entirely, because the images API is not where they live.
+
+#### What an upstream actually accepts
+
+Size, ratio and format are *requests*, not guarantees, and the reason is worth
+knowing before blaming the flag. Provider nodes forward these bodies to their own
+upstream, and most of the catalogue is Venice, whose images API is strict: `size`
+must be one of `auto`, `256x256`, `512x512`, `1024x1024`, `1536x1024`,
+`1024x1536`, `1792x1024`, `1024x1792`; `aspect_ratio` and `resolution` are
+rejected outright (`Unrecognized key(s) in object`); `output_format` is accepted.
+Kling, which advertises 2K/4K tiers, ignores `size` and renders at its 2K default.
+For models the node reaches through OpenRouter (Riverflow, Seedream), a `size`
+tier *is* honoured — routstr-core rewrites it into that endpoint's `resolution`.
+
+So the command sends what was asked for and, if the provider answers 400/422 and
+the body carried decorations, retries once without them (`aspect_ratio`,
+`output_format`, a resolution tier) and says so on stderr:
+
+```
+The provider rejected aspect_ratio (Upstream returned HTTP 400); retrying without it.
+```
+
+A rejected request is never billed, so the retry costs a round trip rather than
+sats — and a prompt-only request is never retried, because nothing was striped
+from it. A pixel `size` is not stripped either: the caller named exact
+dimensions, and silently returning a different shape would be worse than the
+error.
+
+No API key is attached unless `--client` asks for one: the daemon pays the
+provider node from its own provider key, and a client key would move the charge
+onto that client's balance instead. Use `routstrd balance --api-keys` to see
+those balances.
+
+A prompt of `-` reads stdin, so a long prompt can survive shell quoting:
+
+```sh
+routstrd image "$(cat prompt.txt)"
+routstrd image - < prompt.txt
+routstrd image "a red apple on a white background" -o apple.png
+routstrd image "a wide scene" -m kling-v4-text-to-image -s 1536x1024
+routstrd image "a simple blue circle" --json | jq -r '.images[0].path'
+routstrd image "a small dot" -o - > dot.png   # bytes on stdout, summary on stderr
+routstrd image --list
+```
+
+Output naming follows the bytes: providers may ignore `output_format` (Recraft
+returns WebP for a plain prompt), so the container is sniffed from the magic
+number and the extension matches what was actually written. Several images get
+`-1`, `-2`, … before the extension rather than overwriting one file, a directory
+target (`-o out/`) receives `rout-image-<timestamp>-<n>.<ext>`, and a path with
+no extension gets one.
+
+After writing, the command reports the billed cost by looking the request up in
+`/usage` (model plus start time, polled for a couple of seconds because the row
+settles after the response body). If the row never arrives it prints the
+catalogue price and points at `routstrd usage`. Every request is a real charge
+at the node's per-image price — `routstrd image --list` shows it per model,
+which is 13–900 sats in the current catalogue — and image generation is slow
+enough (a Kling 2K render measured ~50s) that the CLI gives `/v1/images/generations`
+the 10-minute request bound instead of the default two minutes.
+
 ### `routstrd usage`
 
 Show recent usage logs and total sats cost.
