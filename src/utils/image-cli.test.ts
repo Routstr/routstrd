@@ -5,6 +5,7 @@ import {
   extensionFor,
   findUsageRow,
   formatBytes,
+  formatFromExtension,
   formatImageModelList,
   formatSats,
   imageModels,
@@ -19,6 +20,7 @@ import {
   sizeWarnings,
   sniffImageFormat,
   strippableFields,
+  withFormatExtension,
   type ImageModel,
 } from "./image-cli";
 
@@ -444,6 +446,16 @@ describe("formats and output paths", () => {
       "out/rout-image-20261122-064512-1.png",
       "out/rout-image-20261122-064512-2.png",
     ]);
+  });
+
+  test("reads a format out of a path and rewrites the extension", () => {
+    expect(formatFromExtension("cat.png")).toBe("png");
+    expect(formatFromExtension("cat.JPG")).toBe("jpeg");
+    expect(formatFromExtension("cat")).toBeUndefined();
+    // Numbering survives the swap: `-o cat.png -n 2` is cat-1.webp, cat-2.webp.
+    expect(withFormatExtension("cat-2.png", "webp")).toBe("cat-2.webp");
+    expect(withFormatExtension("out/cat.jpg", "png")).toBe("out/cat.png");
+    expect(withFormatExtension("cat", "webp")).toBe("cat.webp");
   });
 
   test("recognizes the stdout target", () => {

@@ -106,6 +106,7 @@ import {
   findUsageRow,
   formatBytes,
   formatImageModelList,
+  formatFromExtension,
   formatSats,
   isStdoutOutput,
   outputPaths,
@@ -114,6 +115,7 @@ import {
   selectDefaultImageModel,
   sizeWarnings,
   sniffImageFormat,
+  withFormatExtension,
   strippableFields,
   type ImageModel,
   type OutputFormat,
@@ -2109,17 +2111,33 @@ program
 
       // One path per decoded image; a provider that returns more than asked for
       // still gets a distinct name, because `outputPaths` numbers by count.
-      const target = outputPaths({
+      const requested = outputPaths({
         output: options.output,
         count: decoded.length,
         format: imageFormat,
         now: stampedAt,
         outputIsDirectory,
       })[written.length];
-      if (!target) {
+      if (!requested) {
         console.error("Could not work out an output path for the image.");
         process.exit(1);
       }
+
+      // A name is a promise about content, and the provider decides the content.
+      // Recraft ignores `output_format` and returns WebP, so `-o apple.png` would
+      // otherwise leave a .png holding WebP; rename to match what arrived and say
+      // so, since the caller wrote the old name.
+      const declared = formatFromExtension(requested);
+      const target =
+        declared && declared !== imageFormat
+          ? withFormatExtension(requested, imageFormat)
+          : requested;
+      if (target !== requested) {
+        console.error(
+          `Note: wrote ${target} — the provider returned ${imageFormat.toUpperCase()}, not ${declared!.toUpperCase()}.`,
+        );
+      }
+
       try {
         mkdirSync(dirname(target), { recursive: true });
         writeFileSync(target, bytes);

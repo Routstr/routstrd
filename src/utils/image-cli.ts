@@ -296,6 +296,28 @@ export function normalizeFormat(raw: string): OutputFormat | undefined {
     : undefined;
 }
 
+/** The format a path's extension implies, if it names one this command writes. */
+export function formatFromExtension(path: string): OutputFormat | undefined {
+  const extension = path.match(KNOWN_EXTENSION)?.[0];
+  return extension ? normalizeFormat(extension) : undefined;
+}
+
+/**
+ * Swap a path's extension for a format's, keeping any numbering.
+ *
+ * `cheap.png` becomes `cheap.webp`, `cat-2.png` becomes `cat-2.webp`.
+ * Used when the provider's bytes disagree with the name the caller asked for.
+ */
+export function withFormatExtension(
+  path: string,
+  format: OutputFormat,
+): string {
+  const extension = extensionFor(format);
+  return KNOWN_EXTENSION.test(path)
+    ? path.replace(KNOWN_EXTENSION, `.${extension}`)
+    : `${path}.${extension}`;
+}
+
 /**
  * The format actually written.
  *

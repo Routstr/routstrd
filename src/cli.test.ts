@@ -1194,6 +1194,27 @@ describe("routstrd image", () => {
     expect(result.stdout).toContain("Generated 2 images with kling-v4-text-to-image");
   });
 
+  test("renames the file when the provider ignores the requested format", async () => {
+    const dir = makeTempDir();
+    // Recraft answers WebP for a plain prompt, so a .png name would be a lie.
+    const webp = Buffer.concat([
+      Buffer.from("RIFF"),
+      Buffer.from([0x24, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBPVP8 "),
+    ]);
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png")],
+      imageProxy([{ b64_json: webp.toString("base64") }]),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(readFileSync(join(dir, "cat.webp"))).toEqual(webp);
+    expect(readdirSync(dir)).toEqual(["cat.webp"]);
+    expect(result.stderr).toContain("Note: wrote");
+    expect(result.stderr).toContain("WEBP, not PNG");
+    expect(result.stdout).toContain("cat.webp");
+  });
+
   test("retries once without decorations the upstream rejects", async () => {
     const dir = makeTempDir();
     // Venice's images schema rejects `aspect_ratio` with a 400 while accepting

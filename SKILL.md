@@ -255,10 +255,12 @@ routstrd image --list
 
 Output naming follows the bytes: providers may ignore `output_format` (Recraft
 returns WebP for a plain prompt), so the container is sniffed from the magic
-number and the extension matches what was actually written. Several images get
-`-1`, `-2`, … before the extension rather than overwriting one file, a directory
-target (`-o out/`) receives `rout-image-<timestamp>-<n>.<ext>`, and a path with
-no extension gets one.
+number and the extension matches what was actually written. A name that
+disagrees with the content is corrected rather than left lying — `-o cat.png`
+holding WebP is written as `cat.webp` with a note on stderr, since the caller
+typed the old name. Several images get `-1`, `-2`, … before the extension rather
+than overwriting one file, a directory target (`-o out/`) receives
+`rout-image-<timestamp>-<n>.<ext>`, and a path with no extension gets one.
 
 After writing, the command reports the billed cost by looking the request up in
 `/usage` (model plus start time, polled for a couple of seconds because the row
