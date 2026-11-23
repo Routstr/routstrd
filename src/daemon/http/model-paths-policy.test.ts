@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "events";
 import { createDaemonRequestHandler } from "./index";
+import { createModelService } from "../models";
 
 /**
  * `/model-paths/policy` is the read/write route behind
@@ -130,5 +131,81 @@ describe("/model-paths/policy", () => {
     expect(res.status).toBe(200);
     expect(writes).toEqual([{}]);
     expect(res.json().output.message).toMatch(/cleared/i);
+  });
+});
+
+/**
+ * The route's deps are optional so older test doubles keep working, which means
+ * a service that computes policy can still reach a handler that never sees it.
+ * This composes the two real layers the daemon wires together, so the contract
+ * between them (shape, and the clear-returns-to-advertiser behaviour) is
+ * exercised without booting a daemon.
+ */
+describe("/model-paths/policy over createModelService", () => {
+  const MODEL_ID = "deepseek-v4.1-flash-1017";
+  const advertiser = {
+    [MODEL_ID]: { routes: [{ url: "https://advertiser.example/v1" }] },
+  };
+
+  function wire() {
+    let local: Record<string, unknown> = {};
+    const manager = {
+      getModelIdMappings: () => ({}),
+      // Identity precedence is per model key: the local document wins for the
+      // keys it has, the advertiser's fills the rest.
+      getModelPathWhitelist: () => ({ ...advertiser, ...local }),
+      getLocalModelPathWhitelist: () => local,
+      getIdentityPubkey: () => "identity-pubkey",
+      setModelPathWhitelistFromIdentity: async (
+        models: Record<string, unknown>,
+      ) => {
+        local = models;
+        return models;
+      },
+    };
+    const service = createModelService(
+      manager as never,
+      {} as never,
+      {} as never,
+    );
+    const handler = createDaemonRequestHandler({
+      store: { getState: () => ({}) },
+      discoveryAdapter: {},
+      modelManager: manager,
+      getModelPathPolicySource: service.getModelPathPolicySource,
+      setLocalModelPaths: service.setLocalModelPaths,
+    } as any);
+    return { handler, service };
+  }
+
+  it("serves the advertiser's policy until a local one is written, then the local one, then back", async () => {
+    const { handler } = wire();
+
+    const before = await call(handler, "GET", `/model-paths/policy?model=${MODEL_ID}`);
+    expect(before.status).toBe(200);
+    expect(before.json().output).toMatchObject({ source: "nostr", local: false });
+    expect(before.json().output.policy.routes[0].url).toBe(
+      "https://advertiser.example/v1",
+    );
+
+    const written = await call(handler, "POST", "/model-paths/policy", {
+      models: { [MODEL_ID]: { routes: [{ url: "https://local.example/v1" }] } },
+    });
+    expect(written.status).toBe(200);
+
+    const afterWrite = await call(handler, "GET", `/model-paths/policy?model=${MODEL_ID}`);
+    expect(afterWrite.json().output).toMatchObject({ source: "local", local: true });
+    expect(afterWrite.json().output.policy.routes[0].url).toBe(
+      "https://local.example/v1",
+    );
+
+    const cleared = await call(handler, "POST", "/model-paths/policy", { models: {} });
+    expect(cleared.status).toBe(200);
+
+    const afterClear = await call(handler, "GET", `/model-paths/policy?model=${MODEL_ID}`);
+    expect(afterClear.json().output).toMatchObject({ source: "nostr", local: false });
+    expect(afterClear.json().output.policy.routes[0].url).toBe(
+      "https://advertiser.example/v1",
+    );
   });
 });

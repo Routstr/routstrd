@@ -232,10 +232,15 @@ Built in two worktrees (both under `.worktrees/`, already gitignored):
 - **`publishModelPathWhitelist` refuses when no local document exists**, but a
   node that only wants to publish its identity's *existing* external policy has
   no path. Opt-in publishing is otherwise unexercised.
-- **routstrd pins `@routstr/sdk@0.5.1`**, so the routstrd branch needs a SDK
-  release (or a workspace link) before it builds against these APIs. Locally it
-  was verified by copying the worktree's `dist/` over
-  `node_modules/@routstr/sdk/dist`.
+- ~~routstrd pins `@routstr/sdk@0.5.1`~~ — **resolved**: rebased onto `main`,
+  which pins `@routstr/sdk@0.5.2`; the identity APIs ship in that release.
+- **The two model-service functions must reach the HTTP handler.**
+  `createModelService` gained `getModelPathPolicySource` / `setLocalModelPaths`,
+  but an earlier revision wired neither into `createDaemonRequestHandler`, so
+  `model-paths show|set|nostr-sync` answered 501 against a real daemon while all
+  handler tests passed on injected fakes. Both are threaded through
+  `src/daemon/index.ts` now; the gap is noted because a service-only unit test
+  cannot catch it.
 - **`bun test` needs `--timeout 30000`** for the wallet suite: the mint-fetch
   tests exceed the 5s default against a real network. Pre-existing, unrelated
   to this change.

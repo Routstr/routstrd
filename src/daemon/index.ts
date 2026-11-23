@@ -157,6 +157,8 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     getAvailableModels,
     getModelProviders,
     getModelPaths,
+    getModelPathPolicySource,
+    setLocalModelPaths,
     refreshProvidersAndModels,
   } = createModelService(modelManager, providerManager, store, mintDiscovery);
 
@@ -241,6 +243,8 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       getAvailableModels,
       getModelProviders,
       getModelPaths,
+      getModelPathPolicySource,
+      setLocalModelPaths,
       refreshProvidersAndModels,
       mode: config.mode || "apikeys",
       autoModelPath: config.autoModelPath === true,

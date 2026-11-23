@@ -870,21 +870,23 @@ export function createModelService(
   /**
    * Replace the node's own model-path whitelist.
    *
-   * The document is parsed here first only to produce a useful error: the SDK
-   * repeats validation before signing, so nothing invalid reaches the store
-   * either way. An empty object clears the local tier, returning every model to
-   * the configured advertiser's policy.
+   * `models` arrives from an HTTP body, so it is validated and normalized here
+   * *before* signing: the parser is what rejects a document the reader would
+   * refuse (empty routes, duplicate spellings), and the event we store is the
+   * normalized one rather than the raw request body. An empty object clears the
+   * local tier, returning every model to the configured advertiser's policy.
    */
   const setLocalModelPaths = async (
-    models: ModelPathWhitelist,
+    models: Record<string, unknown>,
   ): Promise<ModelPathWhitelist> => {
-    if (Object.keys(models).length > 0) {
-      parseModelPathWhitelist(
-        JSON.stringify({ version: 1, models }),
-        modelManager.getModelIdMappings(),
-      );
-    }
-    return modelManager.setModelPathWhitelistFromIdentity(models);
+    const document: ModelPathWhitelist =
+      Object.keys(models).length > 0
+        ? parseModelPathWhitelist(
+            JSON.stringify({ version: 1, models }),
+            modelManager.getModelIdMappings(),
+          )
+        : {};
+    return modelManager.setModelPathWhitelistFromIdentity(document);
   };
 
   return {
