@@ -16,8 +16,9 @@ If ngit is missing, install it from https://ngit.dev/install.
 directly; `.github/workflows/sync-nostr-github.yml` keeps the two sides in step.
 
 GitHub Actions is what builds and ships this project: `release.yml` produces the
-four platform binaries, publishes to npm with provenance, and creates the GitHub
-Release. Push to `origin` (nostr) and let sync run.
+six platform binaries (Linux glibc and musl, macOS; x64 and arm64), publishes to
+npm with provenance, and creates the GitHub Release. Push to `origin` (nostr) and
+let sync run.
 
 ## Releasing
 

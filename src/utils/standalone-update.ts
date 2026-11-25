@@ -4,6 +4,7 @@ import {
   closeSync,
   constants,
   copyFileSync,
+  existsSync,
   mkdtempSync,
   openSync,
   readSync,
@@ -63,10 +64,42 @@ function normalizeVersion(version: string): string {
   return version.replace(/^v/, "");
 }
 
+export type Libc = "glibc" | "musl";
+
+/**
+ * musl's dynamic loader, per architecture. Its presence is what makes a Linux
+ * host musl: a musl-linked binary cannot start without it, and a glibc host
+ * never has it.
+ */
+const MUSL_LOADERS: Record<string, string[]> = {
+  x64: ["/lib/ld-musl-x86_64.so.1", "/usr/lib/ld-musl-x86_64.so.1"],
+  arm64: ["/lib/ld-musl-aarch64.so.1", "/usr/lib/ld-musl-aarch64.so.1"],
+};
+
+/**
+ * The C library this process runs against. Linux release archives carry the libc
+ * in their name because musl and glibc builds are ABI-incompatible; macOS has a
+ * single C library and no suffix.
+ */
+export function detectLibc(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): Libc {
+  if (platform !== "linux") return "glibc";
+  const loaders = MUSL_LOADERS[arch] ?? [];
+  return loaders.some((loader) => existsSync(loader)) ? "musl" : "glibc";
+}
+
+/**
+ * Release asset name for a platform/architecture/libc combination. `libc`
+ * defaults to glibc because that is what every archive before the musl builds
+ * was; callers that can do better pass detectLibc().
+ */
 export function releaseArchiveName(
   version: string,
   platform: NodeJS.Platform,
   arch: string,
+  libc: Libc = "glibc",
 ): string {
   if (platform !== "linux" && platform !== "darwin") {
     throw new Error(`Standalone updates are not supported on ${platform}.`);
@@ -74,7 +107,8 @@ export function releaseArchiveName(
   if (arch !== "x64" && arch !== "arm64") {
     throw new Error(`Standalone updates are not supported on ${platform}-${arch}.`);
   }
-  return `routstrd-v${normalizeVersion(version)}-${platform}-${arch}.tar.gz`;
+  const libcSuffix = platform === "linux" && libc === "musl" ? "-musl" : "";
+  return `routstrd-v${normalizeVersion(version)}-${platform}-${arch}${libcSuffix}.tar.gz`;
 }
 
 type FetchOptions = {
@@ -172,6 +206,7 @@ export async function getLatestStandaloneRelease(
   arch: string = process.arch,
   fetchImpl: typeof fetch = fetch,
   timeouts: UpdateTimeouts = {},
+  libc: Libc = detectLibc(platform, arch),
 ): Promise<StandaloneRelease> {
   const release = await fetchOrThrow(
     RELEASES_API,
@@ -187,7 +222,7 @@ export async function getLatestStandaloneRelease(
     throw new Error("The latest GitHub Release has an invalid version tag.");
   }
 
-  const archiveName = releaseArchiveName(version, platform, arch);
+  const archiveName = releaseArchiveName(version, platform, arch, libc);
   const archive = release.assets.find((asset) => asset.name === archiveName);
   const checksums = release.assets.find((asset) => asset.name === "SHA256SUMS");
   if (!archive || !checksums) {

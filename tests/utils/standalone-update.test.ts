@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,6 +11,7 @@ import {
 import { tmpdir } from "os";
 import { join } from "path";
 import {
+  detectLibc,
   ensureValidSignature,
   expectedChecksum,
   getLatestStandaloneRelease,
@@ -37,6 +39,19 @@ describe("releaseArchiveName", () => {
     );
   });
 
+  test("suffixes Linux archives with musl", () => {
+    expect(releaseArchiveName("0.5.0", "linux", "x64", "musl")).toBe(
+      "routstrd-v0.5.0-linux-x64-musl.tar.gz",
+    );
+    expect(releaseArchiveName("0.5.0", "linux", "arm64", "musl")).toBe(
+      "routstrd-v0.5.0-linux-arm64-musl.tar.gz",
+    );
+    // macOS has one C library, so the libc argument cannot change its name.
+    expect(releaseArchiveName("0.5.0", "darwin", "arm64", "musl")).toBe(
+      "routstrd-v0.5.0-darwin-arm64.tar.gz",
+    );
+  });
+
   test("rejects unsupported targets", () => {
     expect(() => releaseArchiveName("0.5.0", "win32", "x64")).toThrow(
       "not supported",
@@ -44,6 +59,21 @@ describe("releaseArchiveName", () => {
     expect(() => releaseArchiveName("0.5.0", "linux", "riscv64")).toThrow(
       "not supported",
     );
+  });
+});
+
+describe("detectLibc", () => {
+  test("only Linux can be musl", () => {
+    expect(detectLibc("darwin", "arm64")).toBe("glibc");
+    expect(detectLibc("linux", "riscv64")).toBe("glibc");
+  });
+
+  test("reports the host's C library", () => {
+    // The test host is whatever CI runs on; the result must agree with the
+    // loader the process itself is running against.
+    const muslLoader = process.arch === "arm64" ? "ld-musl-aarch64" : "ld-musl-x86_64";
+    const expected = existsSync(`/lib/${muslLoader}.so.1`) ? "musl" : "glibc";
+    expect(detectLibc()).toBe(expected);
   });
 });
 
@@ -69,6 +99,31 @@ describe("release metadata", () => {
     expect(release.version).toBe("0.5.0");
     expect(release.archive.name).toBe("routstrd-v0.5.0-linux-x64.tar.gz");
     expect(release.checksums.name).toBe("SHA256SUMS");
+  });
+
+  test("selects the musl archive on a musl host", async () => {
+    const fetchImpl = (async () =>
+      Response.json({
+        tag_name: "v0.5.0",
+        assets: [
+          {
+            name: "routstrd-v0.5.0-linux-x64.tar.gz",
+            browser_download_url: "https://example.com/glibc.tar.gz",
+          },
+          {
+            name: "routstrd-v0.5.0-linux-x64-musl.tar.gz",
+            browser_download_url: "https://example.com/musl.tar.gz",
+          },
+          {
+            name: "SHA256SUMS",
+            browser_download_url: "https://example.com/SHA256SUMS",
+          },
+        ],
+      })) as typeof fetch;
+
+    const release = await getLatestStandaloneRelease("linux", "x64", fetchImpl, {}, "musl");
+
+    expect(release.archive.browser_download_url).toBe("https://example.com/musl.tar.gz");
   });
 
   test("rejects releases without the target artifact", async () => {

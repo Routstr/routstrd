@@ -3,10 +3,10 @@
 #
 #   curl -fsSL https://github.com/Routstr/routstrd/releases/latest/download/install.sh | sh
 #
-# Downloads the standalone archive for this platform from the GitHub Release,
-# verifies it against the release SHA256SUMS, and installs the `routstrd`
-# executable. Needs only `sh`, `tar`, `curl` (or `wget`) and a SHA256 tool --
-# not Bun, Node.js, or npm.
+# Downloads the standalone archive for this platform (and, on Linux, this C
+# library: glibc or musl) from the GitHub Release, verifies it against the release
+# SHA256SUMS, and installs the `routstrd` executable. Needs only `sh`, `tar`,
+# `curl` (or `wget`) and a SHA256 tool -- not Bun, Node.js, or npm.
 #
 # Options (also available as ROUTSTRD_* environment variables): run this file
 # with --help, or see the usage text below, for the full list.
@@ -19,6 +19,7 @@ EXPLICIT_DOWNLOAD_BASE_URL="${ROUTSTRD_DOWNLOAD_BASE_URL:-}"
 VERSION="${ROUTSTRD_VERSION:-}"
 PLATFORM="${ROUTSTRD_PLATFORM:-}"
 ARCH="${ROUTSTRD_ARCH:-}"
+LIBC="${ROUTSTRD_LIBC:-}"
 INSTALL_DIR="${ROUTSTRD_INSTALL_DIR:-}"
 PRINT_ASSET=0
 PLATFORM_DETECTED=0
@@ -32,6 +33,37 @@ DOWNLOAD_TIMEOUT_SECS=900
 say() { printf '%s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
+# Prints "glibc" or "musl" for this Linux host.
+#
+# `ldd --version` is the portable probe: musl's prints "musl libc (aarch64)",
+# glibc's prints "ldd (GNU libc) 2.35". BusyBox ldd prints neither, so fall back
+# to the loader itself -- a musl system always has /lib/ld-musl-*.so.1, a glibc
+# one /lib/ld-linux-*.so.1 -- and assume glibc if even that is inconclusive,
+# since that is what every release before the musl builds assumed.
+detect_libc() {
+  if command -v ldd >/dev/null 2>&1; then
+    libc_probe="$(ldd --version 2>&1 | head -n 1 || true)"
+    case "$libc_probe" in
+      *musl*) printf 'musl\n'; return 0 ;;
+      *GLIBC*|*glibc*|*GNU*) printf 'glibc\n'; return 0 ;;
+    esac
+  fi
+  for musl_loader in /lib/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+    if [ -e "$musl_loader" ]; then printf 'musl\n'; return 0; fi
+  done
+  printf 'glibc\n'
+}
+
+# A standalone `bun build --compile` musl binary links libstdc++ dynamically,
+# which Alpine does not install by default. Detection is best-effort (a
+# non-standard lib directory reads as missing), so this only ever warns.
+has_libstdcpp() {
+  for libstdcpp in /usr/lib/libstdc++.so.6 /lib/libstdc++.so.6; do
+    if [ -e "$libstdcpp" ]; then return 0; fi
+  done
+  return 1
+}
+
 usage() {
   cat <<'EOF'
 Install routstrd from a standalone GitHub Release.
@@ -44,6 +76,7 @@ Options:
   --install-dir <path>       Alias for --dir
   --platform <platform>      Override platform detection (linux|darwin)
   --arch <arch>              Override architecture detection (x64|arm64)
+  --libc <libc>              Override Linux C library detection (glibc|musl)
   --repo <owner/name>        GitHub repository (default: Routstr/routstrd)
   --api-base-url <url>       GitHub API base URL (testing/mirrors)
   --download-base-url <url>  Release download base URL (testing/mirrors)
@@ -51,7 +84,7 @@ Options:
   --help                     Show this help
 
 Environment: ROUTSTRD_VERSION, ROUTSTRD_INSTALL_DIR, ROUTSTRD_PLATFORM,
-  ROUTSTRD_ARCH, ROUTSTRD_REPO, ROUTSTRD_API_BASE_URL,
+  ROUTSTRD_ARCH, ROUTSTRD_LIBC, ROUTSTRD_REPO, ROUTSTRD_API_BASE_URL,
   ROUTSTRD_DOWNLOAD_BASE_URL, GITHUB_TOKEN (for API rate limits)
 EOF
 }
@@ -62,6 +95,7 @@ while [ $# -gt 0 ]; do
     --dir|--install-dir) [ $# -ge 2 ] || die "$1 requires a value"; INSTALL_DIR="$2"; shift 2 ;;
     --platform) [ $# -ge 2 ] || die "--platform requires a value"; PLATFORM="$2"; shift 2 ;;
     --arch) [ $# -ge 2 ] || die "--arch requires a value"; ARCH="$2"; shift 2 ;;
+    --libc) [ $# -ge 2 ] || die "--libc requires a value"; LIBC="$2"; shift 2 ;;
     --repo) [ $# -ge 2 ] || die "--repo requires a value"; REPO="$2"; shift 2 ;;
     --api-base-url) [ $# -ge 2 ] || die "--api-base-url requires a value"; API_BASE_URL="$2"; shift 2 ;;
     --download-base-url) [ $# -ge 2 ] || die "--download-base-url requires a value"; EXPLICIT_DOWNLOAD_BASE_URL="$2"; shift 2 ;;
@@ -111,6 +145,22 @@ case "$ARCH" in
   x64|arm64) ;;
   *) die "unsupported architecture '$ARCH'; expected x64 or arm64." ;;
 esac
+
+# musl and glibc are ABI-incompatible, so Linux archives carry the libc in their
+# name. macOS has one C library, so it has no suffix and rejects --libc.
+LIBC_SUFFIX=""
+if [ "$PLATFORM" = darwin ]; then
+  [ -z "$LIBC" ] || die "--libc applies to Linux releases only."
+else
+  if [ -z "$LIBC" ]; then
+    LIBC="$(detect_libc)"
+  fi
+  case "$LIBC" in
+    glibc) ;;
+    musl) LIBC_SUFFIX="-musl" ;;
+    *) die "unsupported libc '$LIBC'; expected glibc or musl." ;;
+  esac
+fi
 
 # Resolved lazily by require_http_client, so --print-asset does not need either.
 HTTP_CLIENT=""
@@ -173,7 +223,8 @@ case "$VERSION" in
   *[!0-9A-Za-z.+-]*) die "invalid version '$VERSION'." ;;
 esac
 
-ASSET="routstrd-v${VERSION}-${PLATFORM}-${ARCH}.tar.gz"
+ASSET="routstrd-v${VERSION}-${PLATFORM}-${ARCH}${LIBC_SUFFIX}.tar.gz"
+TARGET_LABEL="${PLATFORM}-${ARCH}${LIBC_SUFFIX}"
 
 if [ "$PRINT_ASSET" = 1 ]; then
   printf '%s\n' "$ASSET"
@@ -272,10 +323,15 @@ RELEASE_BASE_URL="${DOWNLOAD_BASE_URL}/v${VERSION}"
 ARCHIVE="${WORKDIR}/${ASSET}"
 CHECKSUMS="${WORKDIR}/SHA256SUMS"
 
-say "Installing routstrd v${VERSION} (${PLATFORM}-${ARCH})."
+say "Installing routstrd v${VERSION} (${TARGET_LABEL})."
+
+if [ "$LIBC_SUFFIX" = "-musl" ] && ! has_libstdcpp; then
+  say "note: the musl build links the C++ runtime, which this system does not seem to have."
+  say "      If the install fails, run 'apk add libstdc++' and try again."
+fi
 
 if ! fetch_file "${RELEASE_BASE_URL}/${ASSET}" "$ARCHIVE"; then
-  die "could not download ${ASSET} from ${RELEASE_BASE_URL}. Release v${VERSION} may not include a build for ${PLATFORM}-${ARCH}."
+  die "could not download ${ASSET} from ${RELEASE_BASE_URL}. Release v${VERSION} may not include a build for ${TARGET_LABEL}."
 fi
 if ! fetch_file "${RELEASE_BASE_URL}/SHA256SUMS" "$CHECKSUMS"; then
   die "could not download SHA256SUMS from ${RELEASE_BASE_URL}."
@@ -320,8 +376,39 @@ ensure_valid_signature "$STAGED" routstrd
 # Skipped for cross-installs (--platform/--arch overrides), where the binary may
 # not be able to run on this machine at all.
 if [ "$PLATFORM_DETECTED" = 1 ] && [ "$ARCH_DETECTED" = 1 ]; then
-  staged_version="$("$STAGED" --version 2>/dev/null || true)"
+  probe_stderr_file="${WORKDIR}/version-probe.stderr"
+  staged_status=0
+  staged_version="$("$STAGED" --version 2>"$probe_stderr_file")" || staged_status=$?
   if [ "$staged_version" != "$VERSION" ] && [ "$staged_version" != "v$VERSION" ]; then
+    # Empty stdout plus a non-zero exit means the binary never ran at all. The
+    # shell's own message ("not found", "Permission denied", ...) is the only
+    # clue to why, so keep it: reporting "unknown" for every exec failure sends
+    # users hunting for a bad release when the problem is their libc.
+    if [ "$staged_status" -ne 0 ] && [ -z "$staged_version" ]; then
+      # One line is the cause ("...: not found", "Error loading shared library
+      # libstdc++.so.6 ..."); the loader can also emit hundreds of symbol
+      # errors, so never paste all of it.
+      probe_lines="$(wc -l < "$probe_stderr_file" 2>/dev/null | tr -d '[:space:]')"
+      probe_note="$(head -n 1 "$probe_stderr_file" 2>/dev/null | tr -d '\r')"
+      if [ "${probe_lines:-0}" -gt 1 ]; then
+        probe_note="${probe_note} (+$((probe_lines - 1)) more lines)"
+      fi
+      say "error: the downloaded routstrd for ${TARGET_LABEL} could not run on this system (exit ${staged_status}):"
+      say "  ${probe_note:-no output}"
+      say ""
+      if [ "$LIBC_SUFFIX" = "-musl" ]; then
+        say "The musl build links the C++ runtime. On Alpine:"
+        say "  apk add libstdc++"
+      else
+        say "The glibc build needs a glibc system with a matching 64-bit userland, and"
+        say "an install directory that is not mounted noexec. Android/Termux cannot run"
+        say "it, and neither can a 32-bit userland behind a 64-bit kernel."
+      fi
+      say ""
+      say "Install through Bun instead, which needs no standalone runtime:"
+      say "  bun install -g routstrd"
+      exit 1
+    fi
     die "staged routstrd reported version '${staged_version:-unknown}' instead of '${VERSION}'."
   fi
 fi
