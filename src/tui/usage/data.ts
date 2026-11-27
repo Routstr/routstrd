@@ -7,7 +7,7 @@ import {
   isDaemonRunning,
   loadConfig,
 } from "../../utils/daemon-client.ts";
-import type { UsageStats, UsageSummary, TimeWindow, WindowedStats } from "./types.ts";
+import type { UsageStats, UsageSummary, TimeWindow, WindowedStats, WindowedPaymentStats } from "./types.ts";
 
 export { isDaemonRunning };
 
@@ -126,15 +126,33 @@ export async function fetchBalance(): Promise<BalanceInfo | null> {
   }
 }
 
+function windowQuery(window: TimeWindow): string {
+  const tz = new Date().getTimezoneOffset();
+  const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  return `tz=${tz}&window=${window}${timeZone ? `&timezone=${encodeURIComponent(timeZone)}` : ""}`;
+}
+
+export async function fetchPaymentStats(
+  window: TimeWindow,
+  request: typeof callDaemon = callDaemon,
+): Promise<WindowedPaymentStats | null> {
+  try {
+    const result = await request(`/wallet/payment-stats?${windowQuery(window)}`);
+    const stats = result.output as WindowedPaymentStats | undefined;
+    if (result.error || !stats || stats.window !== window) return null;
+    const fields = [stats.sends, stats.receives, stats.swappedSends, stats.sendSwapFees, stats.receiveSwapFees];
+    return fields.every((n) => Number.isSafeInteger(n) && n >= 0) ? stats : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchUsageSummary(
   windowId: TimeWindow = "all",
   request: typeof callDaemon = callDaemon,
 ): Promise<UsageStats | null> {
   try {
-    const tz = new Date().getTimezoneOffset();
-    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-    const timezoneQuery = timeZone ? `&timezone=${encodeURIComponent(timeZone)}` : "";
-    const result = await request(`/usage/summary?tz=${tz}&window=${windowId}${timezoneQuery}`);
+    const result = await request(`/usage/summary?${windowQuery(windowId)}`);
     if (result.error) return null;
 
     const summary = result.output as UsageSummary | undefined;

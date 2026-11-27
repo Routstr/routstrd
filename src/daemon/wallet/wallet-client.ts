@@ -1,3 +1,4 @@
+import type { CashuPaymentStats } from "./payment-stats";
 import type { OfflineSweepOptions, OfflineSweepResult } from "./offline-sweep";
 import type { HistoryEntry } from "@cashu/coco-core";
 
@@ -331,6 +332,7 @@ export interface WalletClient {
   setDefaultMint(url: string): Promise<string>;
   /** Release resources held by in-process wallet implementations. */
   dispose?(): Promise<void>;
+  getCashuPaymentStats?(start: number | undefined, end: number): Promise<CashuPaymentStats>;
   getHistory(offset?: number, limit?: number): Promise<HistoryEntry[]>;
   /** Look up a single transaction by its history entry ID. */
   getHistoryEntryById(id: string): Promise<HistoryEntry | null>;

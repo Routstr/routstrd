@@ -463,6 +463,19 @@ Response:
 }
 ```
 
+## Usage monitor
+
+Run `rout monitor` to see model spend, requests, and tokens in **Usage
+Stats**. The **Payment Stats (Send/Receive)** box shows Cashu swap fees,
+transaction counts, and how many sends needed a swap. Both boxes follow the
+selected time window.
+
+A send counts when the wallet issues the token, even if it hasn't been
+redeemed. A receive counts when it is credited. Fees are based on confirmed
+send and receive swaps in the active wallet database, not failed attempts or
+quoted fees. Lightning fees and pre-melt swaps are excluded. Wallet backups
+aren't included, so older windows may show only partial records.
+
 ## Wallet storage
 
 The in-process Cashu wallet stores its mnemonic and proof database in

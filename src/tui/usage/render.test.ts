@@ -490,13 +490,36 @@ describe("renderOverview", () => {
     expect(out).not.toContain("888");
   });
 
+  test("shows three payment rows and keeps tokens with usage", () => {
+    const stats: UsageStats = { ...windowedStats, payments: {
+      window: "30d", start: null, firstRecordedAt: null,
+      sends: 195, receives: 26, swappedSends: 126, sendSwapFees: 1298, receiveSwapFees: 469,
+    } };
+    for (const width of [80, 140]) {
+      const out = stripAnsi(renderOverview(stats, balance, null, width, "30d"));
+      expect(out).toContain("Payment Stats (Send/Receive)");
+      expect(out).toContain(`Cashu swap fees · 30d: ${(1767).toLocaleString()} sat (S: ${(1298).toLocaleString()} / R: 469)`);
+      expect(out).toContain("Cashu Transactions: 221 (S: 195 / R: 26)");
+      expect(out).toContain("Sends Requiring Swap: 126/195");
+      expect(out).toContain("Total Tokens:");
+      expect(out).not.toMatch(/Avg Cost\/Req|Avg Tokens\/Req|Prompt\/Comp/);
+    }
+    const partial = { ...stats, payments: { ...stats.payments!, start: 1, firstRecordedAt: 86_400_000 } };
+    const partialOut = stripAnsi(renderOverview(partial, balance, null, 140, "30d"));
+    expect(partialOut).toContain("Sends Requiring Swap: 126/195 · records since");
+
+    const changed = stripAnsi(renderOverview(stats, balance, null, 140, "7d"));
+    expect(changed).toContain("Payment stats unavailable");
+    expect(changed).not.toContain("Cashu Transactions: 221");
+  });
+
   test("renders the window selector directly under the Balance box", () => {
     const out = renderOverview(windowedStats, balance, null, 120, "7d");
     const lines = stripAnsi(out).split("\n");
 
     const balanceIdx = lines.findIndex((line) => line.includes("Balance"));
     const windowIdx = lines.findIndex((line) => line.includes("Time Window"));
-    const statsIdx = lines.findIndex((line) => line.includes("Stats of Sats"));
+    const statsIdx = lines.findIndex((line) => line.includes("Usage Stats"));
 
     expect(balanceIdx).toBeGreaterThanOrEqual(0);
     expect(windowIdx).toBeGreaterThan(balanceIdx);
@@ -554,11 +577,11 @@ describe("renderOverview monthly remaining", () => {
     return stripAnsi(out).split("\n");
   }
 
-  test("renders in the System Status box, not in Stats of Sats", () => {
+  test("renders in the System Status box, not in Usage Stats", () => {
     const lines = rows(renderOverview(statsFor(NPUB), balance, status, 120, "all", quota));
     const monthlyIdx = lines.findIndex((line) => line.includes("Monthly Remaining"));
     const statusIdx = lines.findIndex((line) => line.includes("System Status"));
-    const statsIdx = lines.findIndex((line) => line.includes("Stats of Sats"));
+    const statsIdx = lines.findIndex((line) => line.includes("Usage Stats"));
 
     expect(monthlyIdx).toBeGreaterThan(statusIdx);
     expect(monthlyIdx).toBeLessThan(statsIdx);
@@ -758,9 +781,9 @@ describe("renderBox", () => {
   });
 
   test("puts the title in the top border", () => {
-    const [topBorder] = renderBox(["body"], 40, "Stats of Sats").split("\n");
+    const [topBorder] = renderBox(["body"], 40, "Usage Stats").split("\n");
 
-    expect(topBorder).toContain("Stats of Sats");
+    expect(topBorder).toContain("Usage Stats");
   });
 
   test("pads content rows so ANSI-coloured lines still align", () => {
@@ -790,7 +813,7 @@ describe("renderBox", () => {
     const left = renderBox(
       ["Total Spent: 12.78k sats", "Total Requests: 1.0k"],
       halfWidth1,
-      "Stats of Sats",
+      "Usage Stats",
     ).split("\n");
     const right = renderBox(
       ["Total Tokens: 25.8M", "Avg Tokens/Req: 25.8K"],

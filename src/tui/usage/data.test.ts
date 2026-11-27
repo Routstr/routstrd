@@ -3,7 +3,7 @@ import { generateSecretKey, nip19 } from "nostr-tools";
 import { DEFAULT_CONFIG, type RoutstrdConfig } from "../../utils/config.ts";
 import type { callAuth } from "../../utils/daemon-client.ts";
 import { npubFromSecretKey } from "../../utils/nip98.ts";
-import { fetchMonthlyQuota, monthlyQuotaForNpub } from "./data.ts";
+import { fetchMonthlyQuota, fetchPaymentStats, monthlyQuotaForNpub } from "./data.ts";
 
 const SECRET = generateSecretKey();
 const SELF = npubFromSecretKey(SECRET);
@@ -183,5 +183,24 @@ describe("fetchMonthlyQuota", () => {
 
     expect(unlimited).toBeNull();
     expect(olderProxy).toBeNull();
+  });
+});
+
+
+describe("fetchPaymentStats", () => {
+  test("requests the wallet endpoint with the selected window and preserves real zeroes", async () => {
+    const calls: string[] = [];
+    const output = { window: "7d" as const, start: 0, firstRecordedAt: null, sends: 0, receives: 0,
+      swappedSends: 0, sendSwapFees: 0, receiveSwapFees: 0 };
+    expect(await fetchPaymentStats("7d", authStub({ output }, calls))).toEqual(output);
+    const url = new URL(calls[0]!, "http://localhost");
+    expect(url.pathname).toBe("/wallet/payment-stats");
+    expect(url.searchParams.get("window")).toBe("7d");
+    expect(url.searchParams.has("tz")).toBe(true);
+  });
+
+  test("does not treat unavailable data or the wrong window as zero fees", async () => {
+    expect(await fetchPaymentStats("7d", authStub({ error: "Not found" }))).toBeNull();
+    expect(await fetchPaymentStats("7d", authStub({ output: { window: "all" } }))).toBeNull();
   });
 });
