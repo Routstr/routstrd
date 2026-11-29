@@ -1,6 +1,7 @@
 import {
   canonicalIdForModel,
   canonicalizeModelId,
+  canonicalizeModelPathKey,
   canonicalModelPath,
   clearModelPathsCache,
   findModelForId,
@@ -867,26 +868,27 @@ export function createModelService(
     return { source: local ? "local" : "nostr", policy };
   };
 
-  /**
-   * Replace the node's own model-path whitelist.
-   *
-   * `models` arrives from an HTTP body, so it is validated and normalized here
-   * *before* signing: the parser is what rejects a document the reader would
-   * refuse (empty routes, duplicate spellings), and the event we store is the
-   * normalized one rather than the raw request body. An empty object clears the
-   * local tier, returning every model to the configured advertiser's policy.
-   */
-  const setLocalModelPaths = async (
+  // Serialize edits and clears: two overlapping CLI writes must not both
+  // read the same local snapshot and discard each other's changes.
+  let policyWrites = Promise.resolve();
+  const setLocalModelPaths = (
     models: Record<string, unknown>,
+    mergeLocal = false,
   ): Promise<ModelPathWhitelist> => {
-    const document: ModelPathWhitelist =
-      Object.keys(models).length > 0
-        ? parseModelPathWhitelist(
-            JSON.stringify({ version: 1, models }),
-            modelManager.getModelIdMappings(),
-          )
-        : {};
-    return modelManager.setModelPathWhitelistFromIdentity(document);
+    const write = policyWrites.then(async () => {
+      const mappings = modelManager.getModelIdMappings();
+      const edits = parseModelPathWhitelist(JSON.stringify({ version: 1, models }), mappings);
+      const document = { ...edits };
+      if (mergeLocal) {
+        const changed = new Set(Object.keys(edits).map(key => canonicalizeModelPathKey(key, mappings)));
+        for (const [key, policy] of Object.entries(modelManager.getLocalModelPathWhitelist())) {
+          if (!changed.has(canonicalizeModelPathKey(key, mappings))) document[key] = policy;
+        }
+      }
+      return modelManager.setModelPathWhitelistFromIdentity(document);
+    });
+    policyWrites = write.then(() => {}, () => {});
+    return write;
   };
 
   return {

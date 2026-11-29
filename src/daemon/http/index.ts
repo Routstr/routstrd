@@ -115,7 +115,7 @@ type DaemonDeps = {
     modelId: string,
   ) => { source: "local" | "nostr" | "none"; policy?: unknown };
   /** Replace the node's own model-path whitelist; `{}` clears it. */
-  setLocalModelPaths?: (models: Record<string, unknown>) => Promise<unknown>;
+  setLocalModelPaths?: (models: Record<string, unknown>, mergeLocal?: boolean) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: ClientMode;
   /** Nostr hex pubkey for routstr review/audit events (kind 38425). */
@@ -651,7 +651,7 @@ export function createDaemonRequestHandler(deps: {
     modelId: string,
   ) => { source: "local" | "nostr" | "none"; policy?: unknown };
   /** Replace the node's own model-path whitelist; `{}` clears it. */
-  setLocalModelPaths?: (models: Record<string, unknown>) => Promise<unknown>;
+  setLocalModelPaths?: (models: Record<string, unknown>, mergeLocal?: boolean) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1498,7 +1498,7 @@ export function createDaemonRequestHandler(deps: {
         return;
       }
 
-      if (req.method === "POST") {
+      if (req.method === "POST" || req.method === "PATCH") {
         await respond(res, async () => {
           const body = await readJsonBody(req, maxRequestBytes);
           const models = body.models;
@@ -1506,6 +1506,10 @@ export function createDaemonRequestHandler(deps: {
           // otherwise silently clear every local override.
           if (models === null || typeof models !== "object" || Array.isArray(models)) {
             throw new WalletHttpError(400, "'models' must be an object.");
+          }
+          const mergeLocal = req.method === "PATCH";
+          if (mergeLocal && Object.keys(models).length === 0) {
+            throw new WalletHttpError(400, "PATCH requires at least one model.");
           }
           if (!deps.setLocalModelPaths) {
             throw new WalletHttpError(501, "This daemon does not support local model paths.");
@@ -1518,6 +1522,7 @@ export function createDaemonRequestHandler(deps: {
           }
           const applied = await deps.setLocalModelPaths(
             models as Record<string, unknown>,
+            mergeLocal,
           );
           return {
             output: {
@@ -1525,6 +1530,7 @@ export function createDaemonRequestHandler(deps: {
                 ? "Local model paths cleared; the configured author's policy applies again."
                 : "Local model paths saved.",
               models: applied,
+              autoModelPath: settings.autoModelPath,
             },
           };
         });

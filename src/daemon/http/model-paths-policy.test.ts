@@ -147,7 +147,7 @@ describe("/model-paths/policy over createModelService", () => {
     [MODEL_ID]: { routes: [{ url: "https://advertiser.example/v1" }] },
   };
 
-  function wire() {
+  function wire(autoModelPath = false) {
     let local: Record<string, unknown> = {};
     const manager = {
       getModelIdMappings: () => ({}),
@@ -172,10 +172,29 @@ describe("/model-paths/policy over createModelService", () => {
       store: { getState: () => ({}) },
       discoveryAdapter: {},
       modelManager: manager,
+      autoModelPath,
       getModelPathPolicySource: service.getModelPathPolicySource,
       setLocalModelPaths: service.setLocalModelPaths,
     } as any);
     return { handler, service };
+  }
+
+  for (const enabled of [true, false]) {
+    it(`patches local models without copying advertiser keys (autoModelPath=${enabled})`, async () => {
+      const { handler, service } = wire(enabled);
+      const update = (model: string) => call(handler, "PATCH", "/model-paths/policy", {
+        models: { [model]: { routes: [{ url: "https://local.example/v1" }] } },
+      });
+      const [, second] = await Promise.all([update("model-A"), update("model-B")]);
+      expect(second.status).toBe(200);
+      expect(second.json().output.autoModelPath).toBe(enabled);
+      expect(service.getModelPathPolicySource("model-A").source).toBe("local");
+      expect(service.getModelPathPolicySource("model-B").source).toBe("local");
+      expect(service.getModelPathPolicySource(MODEL_ID).source).toBe("nostr");
+      const empty = await call(handler, "PATCH", "/model-paths/policy", { models: {} });
+      expect(empty.status).toBe(400);
+      expect(service.getModelPathPolicySource("model-A").source).toBe("local");
+    });
   }
 
   it("serves the advertiser's policy until a local one is written, then the local one, then back", async () => {

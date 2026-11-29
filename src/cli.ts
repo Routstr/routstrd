@@ -2155,7 +2155,7 @@ modelPathsCmd
       : undefined;
 
     const result = await callDaemon("/model-paths/policy", {
-      method: "POST",
+      method: "PATCH",
       body: {
         models: {
           [model]: { routes, ...(nodes?.length ? { nodes } : {}) },
@@ -2167,10 +2167,12 @@ modelPathsCmd
       process.exit(1);
     }
 
-    const output = result.output as { message?: string } | undefined;
+    const output = result.output as { message?: string; autoModelPath?: boolean } | undefined;
     console.log(output?.message ?? `Local model paths saved for ${model}.`);
     console.log(
-      "\nThe list is stored locally and applied to the next routed request. It is not published to relays.",
+      output?.autoModelPath
+        ? "Automatic model-path selection is on; eligible requests can use this local policy."
+        : "Automatic model-path selection is off. Enable it with: routstrd models auto-model-path on",
     );
     console.log("Run 'routstrd models -m " + model + " --paths' to see the candidates.");
   });

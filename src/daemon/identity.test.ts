@@ -39,6 +39,10 @@ describe("resolveDaemonIdentity", () => {
     ).toBeUndefined();
   });
 
+  test("treats an out-of-range private scalar as no identity", () => {
+    expect(resolveDaemonIdentity({ ...DEFAULT_CONFIG, nsec: "0".repeat(64) })).toBeUndefined();
+  });
+
   test("agrees with getUserNpub about the identity", () => {
     const identity = resolveDaemonIdentity({ ...DEFAULT_CONFIG, nsec: NSEC });
     expect(identity?.pubkey).toBe(getPublicKey(SECRET));

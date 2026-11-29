@@ -184,11 +184,9 @@ routstrd model-paths nostr-sync               # delete our event → configured 
 and `routstrd models -m <id> --paths` prints the tier before the candidate table:
 `Policy: your identity` / `Policy: Nostr (configured author)` / `Policy: none`.
 
-`set` replaces the whole local document per call rather than doing per-route add/rm. With per-model
-document precedence (see §3), a per-route mutation command would have to read the effective
-policy, subtract one route, and rewrite the local document — which silently promotes the
-advertiser's other routes into your local tier. Replacing the document keeps "this model follows my
-list" true.
+`set` replaces only the named model's local policy. The daemon merges the edit
+with the local document, never with the advertiser's routes. `nostr-sync`
+clears the entire local document.
 
 ## 7. Sequencing
 

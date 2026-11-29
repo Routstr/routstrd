@@ -29,17 +29,15 @@ export function resolveDaemonIdentity(
   config: RoutstrdConfig,
 ): DaemonIdentity | undefined {
   if (!config.nsec) return undefined;
-  let secretKey: Uint8Array;
   try {
-    secretKey = parseSecretKey(config.nsec);
+    const secretKey = parseSecretKey(config.nsec);
+    return {
+      pubkey: getPublicKey(secretKey),
+      sign: (template) => finalizeEvent(template, secretKey),
+    };
   } catch {
     // A malformed nsec is reported by the commands that need it (npub, auth);
     // here it only means "no local policy tier", never a boot failure.
     return undefined;
   }
-  const pubkey = getPublicKey(secretKey);
-  return {
-    pubkey,
-    sign: (template) => finalizeEvent(template, secretKey),
-  };
 }
