@@ -325,6 +325,44 @@ describe("real SDK routed responses", () => {
     } finally { await closeUpstream(); }
   });
 
+  it("forwards identical Responses input when HTTP chunks split UTF-8 characters", async () => {
+    const { base, call, upstreamBodies, closeUpstream } = await routedFixture("success");
+    const headers = { "x-api-key": "sk-test-client", "content-type": "application/json" };
+    const payload = {
+      model: "model",
+      input: [{ role: "user", content: "│ table ─┼─ │ café 🚀" }],
+      prompt_cache_key: "caller-cache-key",
+    };
+    const body = JSON.stringify(payload);
+    const bytes = Buffer.from(body);
+    const boxDrawing = bytes.indexOf(Buffer.from("─"));
+    const emoji = bytes.indexOf(Buffer.from("🚀"));
+    try {
+      const response = await call("/v1/responses", { method: "POST", headers, body });
+      expect(response.status).toBe(200);
+      await response.text();
+
+      const status = await new Promise<number | undefined>((resolve, reject) => {
+        const request = httpRequest(`${base}/v1/responses`, {
+          method: "POST", headers: { ...headers, "transfer-encoding": "chunked" },
+        }, (response) => {
+          response.on("error", reject);
+          response.on("end", () => resolve(response.statusCode));
+          response.resume();
+        });
+        request.on("error", reject);
+        // Split the three-byte glyph after its first byte and the four-byte emoji in half.
+        request.write(bytes.subarray(0, boxDrawing + 1));
+        request.write(bytes.subarray(boxDrawing + 1, emoji + 2));
+        request.end(bytes.subarray(emoji + 2));
+      });
+      expect(status).toBe(200);
+      expect(upstreamBodies).toHaveLength(2);
+      expect(JSON.parse(upstreamBodies[0]!)).toMatchObject(payload);
+      expect(upstreamBodies[1]).toBe(upstreamBodies[0]);
+    } finally { await closeUpstream(); }
+  });
+
   it("preserves the upstream cache key and omits the stored session ID from GET /usage", async () => {
     const { call, driver, usage, upstreamBodies, closeUpstream } = await routedFixture("success");
     try {

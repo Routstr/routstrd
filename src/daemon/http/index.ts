@@ -4,6 +4,7 @@ import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { randomBytes } from "crypto";
 import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
+import { StringDecoder } from "node:string_decoder";
 import {
   routeRequests,
   beginRequestLifecycle,
@@ -153,6 +154,7 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<string>
 
   return new Promise((resolve, reject) => {
     let data = "";
+    const decoder = new StringDecoder("utf8");
     let received = 0;
     const cleanup = () => {
       req.removeListener("data", onData);
@@ -172,9 +174,10 @@ async function readBody(req: IncomingMessage, maxBytes: number): Promise<string>
         reject(new RequestBodyTooLargeError(maxBytes));
         return;
       }
-      data += chunk.toString();
+      // A UTF-8 character can span buffers. Preserve pending bytes until the next chunk.
+      data += typeof chunk === "string" ? decoder.end() + chunk : decoder.write(chunk);
     };
-    const onEnd = () => { cleanup(); resolve(data); };
+    const onEnd = () => { cleanup(); resolve(data + decoder.end()); };
     const onError = (error: Error) => { cleanup(); reject(error); };
     const onAborted = () => onError(new Error("Request aborted."));
     if (req.aborted) { onAborted(); return; }
