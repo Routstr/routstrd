@@ -820,3 +820,37 @@ describe("renderBox", () => {
     }
   });
 });
+
+describe("renderRecent image usage", () => {
+  function imageStats(outputImages?: number, completionTokens = 0): UsageStats {
+    return {
+      ...statsFor(NPUB),
+      entries: [{
+        id: "image", timestamp: Date.now(), modelId: "image-model",
+        baseUrl: "https://node.example", provider: "venice", requestId: "image-request",
+        promptTokens: 0, completionTokens, totalTokens: completionTokens,
+        cost: 0, satsCost: 140.577, totalMsats: 140577, outputImages,
+      }],
+    };
+  }
+  test("shows images in OUT while retaining cost and provider", () => {
+    const out = stripAnsi(renderRecent(imageStats(1), 140, buildClientNaming([], [])));
+    expect(out).toMatch(/0\s+-\s+1 img/);
+    expect(out).toContain("140.58 sats");
+    expect(out).toContain("venice");
+  });
+  test("keeps both token and image output when reported", () => {
+    const out = stripAnsi(renderRecent(imageStats(2, 50), 140, buildClientNaming([], [])));
+    expect(out).toContain("50 + 2 img");
+  });
+  test("does not dress a zero image count as an image result", () => {
+    const out = stripAnsi(renderRecent(imageStats(0), 100, buildClientNaming([], [])));
+    expect(out).not.toContain(" img");
+    expect(out).toMatch(/0\s+-\s+0/);
+  });
+  test("leaves old token-only rows unchanged", () => {
+    const old = stripAnsi(renderRecent(imageStats(undefined, 50), 100, buildClientNaming([], [])));
+    expect(old).not.toContain(" img");
+    expect(old).toMatch(/0\s+-\s+50/);
+  });
+});

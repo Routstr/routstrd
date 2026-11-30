@@ -1,3 +1,4 @@
+import { formatImageUsage } from "./utils/usage-display.ts";
 import { IncrementalRequestLogs } from "./utils/incremental-request-logs";
 import { normalizeOfflineSweepMintUrl } from "./daemon/wallet/offline-sweep";
 import type { ParkedTokenRecovery, ParkedTokenReport } from "./daemon/wallet/parked-tokens";
@@ -125,6 +126,7 @@ type UsageEntry = {
   satsCost: number;
   promptTokens: number;
   completionTokens: number;
+  outputImages?: number;
   totalTokens: number;
   client?: string;
 };
@@ -1686,7 +1688,7 @@ program
         `${index + 1}. ${time} | ${entry.modelId} | ${provider} | ${entry.satsCost.toFixed(3)} sats${client}`,
       );
       console.log(
-        `   tokens p/c/t: ${entry.promptTokens}/${entry.completionTokens}/${entry.totalTokens} | request: ${reqId}`,
+        `   tokens p/c/t: ${entry.promptTokens}/${entry.completionTokens}/${entry.totalTokens}${formatImageUsage(entry.outputImages)} | request: ${reqId}`,
       );
     });
   });
