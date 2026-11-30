@@ -238,6 +238,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       mode: config.mode || "apikeys",
       autoModelPath: config.autoModelPath === true,
       maxTokens: config.maxTokens ?? 64000,
+      maxRequestBytes: config.maxRequestBytes,
       routstrPubkey: config.routstrPubkey,
       routstrModelsPubkey: config.routstrModelsPubkey,
       usageTrackingDriver,

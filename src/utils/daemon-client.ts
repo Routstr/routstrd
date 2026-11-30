@@ -17,6 +17,30 @@ export interface CommandResponse {
   error?: string;
 }
 
+/**
+ * The human-readable message from a daemon error body.
+ *
+ * The daemon answers in two shapes and both must stay readable: most routes
+ * send a flat `{ error: "..." }`, while the ingest-side refusals (413) copy
+ * routstr-core's nested envelope `{ error: { message, type, code } }`. Reading
+ * only the flat form would print `[object Object]` for the nested one.
+ */
+export function daemonErrorMessage(
+  body: {
+    error?: string | { message?: string; type?: string; code?: string | number };
+    error_type?: string;
+    message?: string;
+  },
+  status: number,
+): string {
+  if (typeof body.error === "string" && body.error) return body.error;
+  if (body.error && typeof body.error === "object" && typeof body.error.message === "string") {
+    return body.error.message;
+  }
+  if (typeof body.message === "string" && body.message) return body.message;
+  return `HTTP ${status}`;
+}
+
 export async function loadConfig(): Promise<RoutstrdConfig> {
   try {
     if (existsSync(CONFIG_FILE)) {
@@ -352,10 +376,14 @@ export async function callDaemonUrl(
       // surface as a JSON parse failure; fall back to the status text.
       const errorData = (await response
         .json()
-        .catch(() => ({}))) as { error?: string };
+        .catch(() => ({}))) as {
+        error?: string | { message?: string; type?: string; code?: string | number };
+        error_type?: string;
+        message?: string;
+      };
       throw new DaemonHttpError(
         response.status,
-        errorData.error || `HTTP ${response.status}`,
+        daemonErrorMessage(errorData, response.status),
       );
     }
     // A 2xx body is JSON or the URL is not a routstrd daemon; parseJsonBody
