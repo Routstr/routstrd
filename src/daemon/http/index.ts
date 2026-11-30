@@ -110,12 +110,18 @@ type DaemonDeps = {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
-  /** Which tier (local identity / configured author / none) supplies a model's policy. */
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
   getModelPathPolicySource?: (
     modelId: string,
-  ) => { source: "local" | "nostr" | "none"; policy?: unknown };
-  /** Replace the node's own model-path whitelist; `{}` clears it. */
-  setLocalModelPaths?: (models: Record<string, unknown>, mergeLocal?: boolean) => Promise<unknown>;
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: ClientMode;
   /** Nostr hex pubkey for routstr review/audit events (kind 38425). */
@@ -646,12 +652,18 @@ export function createDaemonRequestHandler(deps: {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
-  /** Which tier (local identity / configured author / none) supplies a model's policy. */
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
   getModelPathPolicySource?: (
     modelId: string,
-  ) => { source: "local" | "nostr" | "none"; policy?: unknown };
-  /** Replace the node's own model-path whitelist; `{}` clears it. */
-  setLocalModelPaths?: (models: Record<string, unknown>, mergeLocal?: boolean) => Promise<unknown>;
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1487,7 +1499,7 @@ export function createDaemonRequestHandler(deps: {
             output: {
               model: modelId,
               source,
-              local: source === "local",
+              local: source === "local" || source === "unpinned",
               policy: policy ?? null,
               identityConfigured: Boolean(
                 (deps.modelManager as any).getIdentityPubkey?.(),
@@ -1508,8 +1520,20 @@ export function createDaemonRequestHandler(deps: {
             throw new WalletHttpError(400, "'models' must be an object.");
           }
           const mergeLocal = req.method === "PATCH";
-          if (mergeLocal && Object.keys(models).length === 0) {
-            throw new WalletHttpError(400, "PATCH requires at least one model.");
+          const remove = body.remove;
+          if (
+            remove !== undefined &&
+            (!Array.isArray(remove) ||
+              remove.some((key) => typeof key !== "string" || !key.trim()))
+          ) {
+            throw new WalletHttpError(400, "'remove' must be an array of model ids.");
+          }
+          const removed = (remove ?? []) as string[];
+          if (mergeLocal && Object.keys(models).length === 0 && removed.length === 0) {
+            throw new WalletHttpError(
+              400,
+              "PATCH requires at least one model to set or remove.",
+            );
           }
           if (!deps.setLocalModelPaths) {
             throw new WalletHttpError(501, "This daemon does not support local model paths.");
@@ -1522,13 +1546,17 @@ export function createDaemonRequestHandler(deps: {
           }
           const applied = await deps.setLocalModelPaths(
             models as Record<string, unknown>,
-            mergeLocal,
+            { merge: mergeLocal, remove: removed },
           );
+          const cleared = Object.keys(models).length === 0 && removed.length === 0;
+          const removedOnly = removed.length > 0 && Object.keys(models).length === 0;
           return {
             output: {
-              message: Object.keys(models).length === 0
+              message: cleared
                 ? "Local model paths cleared; the configured author's policy applies again."
-                : "Local model paths saved.",
+                : removedOnly
+                  ? "Local model path entries removed; the configured author's policy applies again."
+                  : "Local model paths saved.",
               models: applied,
               autoModelPath: settings.autoModelPath,
             },
@@ -2932,7 +2960,9 @@ export function createDaemonRequestHandler(deps: {
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        mode: deps.mode,
+        // The SDK has one payment mode since the per-request X-Cashu removal;
+        // `deps.mode` is kept for the daemon's own config compatibility but is
+        // no longer forwarded.
         usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
         sdkStore: deps.store,
         providerManager: deps.providerManager,

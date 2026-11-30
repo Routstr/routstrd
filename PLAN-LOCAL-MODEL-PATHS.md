@@ -178,21 +178,27 @@ Net effect: **the SDK change is limited to author precedence**, which is what sh
 ```bash
 routstrd model-paths show <model>             # which tier applies, and the policy itself
 routstrd model-paths set <model> --routes '<json>' [--nodes '<urls>']
+routstrd model-paths unpin <model>            # our opt-out: route it on price, not the advertiser's list
+routstrd model-paths unset <model>            # drop our entry → the advertiser's policy applies again
 routstrd model-paths nostr-sync               # delete our event → configured policy applies again
 ```
 
 and `routstrd models -m <id> --paths` prints the tier before the candidate table:
-`Policy: your identity` / `Policy: Nostr (configured author)` / `Policy: none`.
+`Policy: your identity` / `Policy: unpinned (your identity)` / `Policy: Nostr (configured author)` / `Policy: none`.
 
 `set` replaces only the named model's local policy. The daemon merges the edit
-with the local document, never with the advertiser's routes. `nostr-sync`
-clears the entire local document.
+with the local document, never with the advertiser's routes. `unpin` stores an
+explicit `{"unpinned": true}` entry, because omitting a model now means "the
+advertiser decides"; `unset` removes one entry; `nostr-sync` clears the entire
+local document.
 
 ## 7. Sequencing
 
 1. ~~SDK: `identityPubkey` + widened predicates + store/relay filter split~~ — done.
 2. ~~SDK: ordering policy + per-key merge for 38427/38426, union for 38423~~ — ordering **descoped**
-   (cost order stays); per-tier document selection + 38423 union shipped.
+   (cost order stays); per-model document merge for 38427 shipped, with a
+   per-model opt-out. 38423/38426 stay non-identity-widened: nothing can write
+   a local version of them, so precedence there would be unreachable at best.
 3. ~~SDK: `identitySigner` + local write~~ — done (`setModelPathWhitelistFromIdentity`).
 4. ~~routstrd: CLI + policy-source line in `--paths`~~ — done.
 5. 38423 has no CLI surface yet; leave until the 38427 path proves itself.
@@ -205,17 +211,22 @@ Built in two worktrees (both under `.worktrees/`, already gitignored):
 
 | Repo | Branch | What |
 | --- | --- | --- |
-| routstr-sdk | `feat/identity-precedence-nostr-configs` | `identityPubkey` / `identitySigner`, widened store reads, per-tier ordering, `setModelPathWhitelistFromIdentity`, `publishModelPathWhitelist`, `getLocalModelPathWhitelist`, `getIdentityPubkey`. 15 new unit tests; 1316 unit + 7 integration green. |
-| routstrd | `feat/identity-model-paths` | `daemon/identity.ts`, `model-paths show|set|nostr-sync`, `GET|POST /model-paths/policy`, policy-source line in `models --paths`. 12 new tests; 1186 pass. |
+| routstr-sdk | `pr/model-path-policy-projection` | `identityPubkey` / `identitySigner`, widened store reads, per-model document merge with `{"unpinned": true}` opt-outs, `setModelPathWhitelistFromIdentity({ merge, remove })`, `getLocalModelPathDocument`, `getModelPathPolicySource`, `publishModelPathWhitelist`. Full unit suite green. |
+| routstrd | `feat/identity-model-paths` | `daemon/identity.ts`, `model-paths show|set|unpin|unset|nostr-sync`, `GET|POST|PATCH /model-paths/policy`, policy-source line in `models --paths`. Full suite green. |
 
 ### Deviations from the plan above
 
 - **Signer lives in the SDK** (§2.5 choice): routstrd passes `finalizeEvent`
   over the parsed `nsec`. The SDK keeps ownership of the store write, so the
   `keepOldVersions` handling for 38427 stays in one place.
-- **`routes` do not merge across tiers**, per-model rather than per-route (§3).
-  Precedence is per document: the winning tier's entry for a model is used
-  whole. That keeps "which list applies to this model" a single answer.
+- **Precedence is per model, not per document** (§3): our entry for a model is
+  used whole, the advertiser's fills the models we do not name. `routes` do not
+  merge across tiers.
+- **Opting out is its own entry.** With per-model merge, an omitted model means
+  "the advertiser decides", so "route this model on price" has to be spelled
+  `{"unpinned": true}`. The opt-out shadows the advertiser's entry and is
+  dropped from the effective whitelist, so routing sees no policy for it; the
+  SDK reports the tier as `unpinned`, distinct from `none`.
 - **Published only on request**: `setModelPathWhitelistFromIdentity` never
   broadcasts (`publishModelPathWhitelist` is separate). A routing preference is
   not public information.
@@ -225,11 +236,18 @@ Built in two worktrees (both under `.worktrees/`, already gitignored):
 
 ### Known gaps
 
-- **38423 union is implemented but has no CLI/HTTP surface yet** (§3 "union,
-  ours first"). It is reachable only by writing the kind-38423 event directly.
+- **38423/38426 are not identity-widened**, so §3's "union, ours first" for the
+  curated list is not implemented. Nothing can write a local version of either
+  kind, and identity precedence outranks newness, so a hand-written local event
+  would pin the table against every later advertiser update. Both land with
+  writers in a separate change.
 - **`publishModelPathWhitelist` refuses when no local document exists**, but a
   node that only wants to publish its identity's *existing* external policy has
   no path. Opt-in publishing is otherwise unexercised.
+- **This branch needs an SDK release that is not cut yet.** The daemon pins
+  `@routstr/sdk@0.5.2`; the per-model merge, opt-out and provenance APIs are on
+  `pr/model-path-policy-projection`. Bump `package.json` and the lockfile in the
+  same change, then re-run the suites and add the real-`ModelManager` test.
 - ~~routstrd pins `@routstr/sdk@0.5.1`~~ — **resolved**: rebased onto `main`,
   which pins `@routstr/sdk@0.5.2`; the identity APIs ship in that release.
 - **The two model-service functions must reach the HTTP handler.**

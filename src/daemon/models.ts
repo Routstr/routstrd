@@ -1,7 +1,6 @@
 import {
   canonicalIdForModel,
   canonicalizeModelId,
-  canonicalizeModelPathKey,
   canonicalModelPath,
   clearModelPathsCache,
   findModelForId,
@@ -10,7 +9,8 @@ import {
   MODEL_PATH_RANKING_BUDGET_MS,
   ProviderManager,
   modelPathPolicyFor,
-  parseModelPathWhitelist,
+  parseModelPathDocument,
+  type ModelPathPolicySource,
   type ModelPathWhitelist,
   type MintDiscovery,
   type Model,
@@ -844,48 +844,36 @@ export function createModelService(
   const getModelPathPolicySource = (
     modelId: string,
   ): {
-    source: "local" | "nostr" | "none";
+    source: ModelPathPolicySource;
     policy: ReturnType<typeof modelPathPolicyFor> | undefined;
-  } => {
-    const mappings = modelManager.getModelIdMappings();
-    const policy = modelPathPolicyFor(
+  } => ({
+    // The SDK owns tier attribution: the local document, not the effective
+    // policy, is what distinguishes "the advertiser does not curate this model"
+    // from "I turned its curation off".
+    source: modelManager.getModelPathPolicySource(modelId),
+    policy: modelPathPolicyFor(
       modelId,
       modelManager.getModelPathWhitelist(),
-      mappings,
-    );
-    if (!policy) return { source: "none", policy: undefined };
-    const identityPubkey = modelManager.getIdentityPubkey?.();
-    // Which tier supplied the policy is answered by looking up the same model
-    // key in each tier, not by inspecting a single "last accepted" event: the
-    // two tiers can hold policy for different models at the same time.
-    const local = identityPubkey
-      ? modelPathPolicyFor(
-          modelId,
-          modelManager.getLocalModelPathWhitelist(),
-          mappings,
-        )
-      : undefined;
-    return { source: local ? "local" : "nostr", policy };
-  };
+      modelManager.getModelIdMappings(),
+    ),
+  });
 
-  // Serialize edits and clears: two overlapping CLI writes must not both
-  // read the same local snapshot and discard each other's changes.
+  // Serialize edits and clears: two overlapping CLI writes must not both read
+  // the same local document and discard each other's changes. The SDK merges
+  // per model, but it does not serialize concurrent callers.
   let policyWrites = Promise.resolve();
   const setLocalModelPaths = (
     models: Record<string, unknown>,
-    mergeLocal = false,
+    options: { merge?: boolean; remove?: readonly string[] } = {},
   ): Promise<ModelPathWhitelist> => {
     const write = policyWrites.then(async () => {
-      const mappings = modelManager.getModelIdMappings();
-      const edits = parseModelPathWhitelist(JSON.stringify({ version: 1, models }), mappings);
-      const document = { ...edits };
-      if (mergeLocal) {
-        const changed = new Set(Object.keys(edits).map(key => canonicalizeModelPathKey(key, mappings)));
-        for (const [key, policy] of Object.entries(modelManager.getLocalModelPathWhitelist())) {
-          if (!changed.has(canonicalizeModelPathKey(key, mappings))) document[key] = policy;
-        }
-      }
-      return modelManager.setModelPathWhitelistFromIdentity(document);
+      // Validate before signing: the parser is what rejects a document the
+      // reader would refuse, and the SDK stores the normalized one.
+      const document = parseModelPathDocument(
+        JSON.stringify({ version: 1, models }),
+        modelManager.getModelIdMappings(),
+      );
+      return modelManager.setModelPathWhitelistFromIdentity(document, options);
     });
     policyWrites = write.then(() => {}, () => {});
     return write;

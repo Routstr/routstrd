@@ -2060,11 +2060,13 @@ const modelPathsCmd = program
     "Manage this node's own model-path whitelist (identity-authored) instead of the configured Nostr list",
   );
 
+type PolicySource = "local" | "nostr" | "unpinned" | "none";
+
 /** Read the policy tier in force for one model. */
 async function fetchPolicy(
   modelId: string,
 ): Promise<{
-  source: "local" | "nostr" | "none";
+  source: PolicySource;
   policy: Record<string, unknown> | null;
   identityConfigured: boolean;
 }> {
@@ -2073,7 +2075,7 @@ async function fetchPolicy(
   );
   if (result.error) throw new Error(result.error);
   return result.output as {
-    source: "local" | "nostr" | "none";
+    source: PolicySource;
     policy: Record<string, unknown> | null;
     identityConfigured: boolean;
   };
@@ -2081,6 +2083,7 @@ async function fetchPolicy(
 
 const SOURCE_LABEL: Record<string, string> = {
   local: "your identity",
+  unpinned: "unpinned (your identity)",
   nostr: "Nostr (configured author)",
   none: "none",
 };
@@ -2088,7 +2091,7 @@ const SOURCE_LABEL: Record<string, string> = {
 modelPathsCmd
   .command("show [model]")
   .description(
-    "Show which policy tier applies to a model (your identity / Nostr / none)",
+    "Show which policy tier applies to a model (your identity / unpinned / Nostr / none)",
   )
   .action(async (model: string | undefined) => {
     await ensureDaemonRunning();
@@ -2108,6 +2111,13 @@ modelPathsCmd
       if (output.source === "none") {
         console.log(
           "\nNo policy applies; requests use provider-price routing with no route pin.",
+        );
+      } else if (output.source === "unpinned") {
+        console.log(
+          "\nYou turned the configured author's curation off for this model;",
+        );
+        console.log(
+          "requests use provider-price routing with no route pin.",
         );
       } else {
         console.log(`\n${JSON.stringify(output.policy, null, 2)}`);
@@ -2175,6 +2185,63 @@ modelPathsCmd
         : "Automatic model-path selection is off. Enable it with: routstrd models auto-model-path on",
     );
     console.log("Run 'routstrd models -m " + model + " --paths' to see the candidates.");
+  });
+
+modelPathsCmd
+  .command("unpin <model>")
+  .description(
+    "Turn the configured author's route whitelist off for one model and route it on price",
+  )
+  .action(async (model: string) => {
+    await ensureDaemonRunning();
+
+    const result = await callDaemon("/model-paths/policy", {
+      method: "PATCH",
+      body: { models: { [model]: { unpinned: true } } },
+    });
+    if (result.error) {
+      console.log(result.error);
+      process.exit(1);
+    }
+
+    const output = result.output as
+      | { message?: string; autoModelPath?: boolean }
+      | undefined;
+    console.log(
+      output?.message ?? `Your own policy no longer applies to ${model}.`,
+    );
+    console.log(
+      "\nRequests for this model use provider-price routing with no route pin.",
+    );
+    if (!output?.autoModelPath) {
+      console.log(
+        "Automatic model-path selection is off. Enable it with: routstrd models auto-model-path on",
+      );
+    }
+  });
+
+modelPathsCmd
+  .command("unset <model>")
+  .description(
+    "Remove your own entry for a model so the configured author's policy applies again",
+  )
+  .action(async (model: string) => {
+    await ensureDaemonRunning();
+
+    const result = await callDaemon("/model-paths/policy", {
+      method: "PATCH",
+      body: { models: {}, remove: [model] },
+    });
+    if (result.error) {
+      console.log(result.error);
+      process.exit(1);
+    }
+
+    const output = result.output as { message?: string } | undefined;
+    console.log(output?.message ?? `Your local entry for ${model} was removed.`);
+    console.log(
+      "\nIf the configured author has a policy for this model, it applies again.",
+    );
   });
 
 modelPathsCmd

@@ -149,18 +149,41 @@ describe("/model-paths/policy over createModelService", () => {
 
   function wire(autoModelPath = false) {
     let local: Record<string, unknown> = {};
+    const isUnpinned = (entry: unknown) =>
+      (entry as { unpinned?: boolean })?.unpinned === true;
+    // Mirrors the SDK projection: the local document decides per key, an
+    // opt-out removes the advertiser's entry without producing a policy.
+    const effective = () => {
+      const merged: Record<string, unknown> = {};
+      const localKeys = new Set(Object.keys(local));
+      for (const [key, policy] of Object.entries(advertiser)) {
+        if (!localKeys.has(key)) merged[key] = policy;
+      }
+      for (const [key, entry] of Object.entries(local)) {
+        if (!isUnpinned(entry)) merged[key] = entry;
+      }
+      return merged;
+    };
     const manager = {
       getModelIdMappings: () => ({}),
-      // Identity precedence is per model key: the local document wins for the
-      // keys it has, the advertiser's fills the rest.
-      getModelPathWhitelist: () => ({ ...advertiser, ...local }),
+      getModelPathWhitelist: effective,
       getLocalModelPathWhitelist: () => local,
+      getLocalModelPathDocument: () => local,
       getIdentityPubkey: () => "identity-pubkey",
+      getModelPathPolicySource: (id: string) => {
+        const entry = Object.hasOwn(local, id) ? local[id] : undefined;
+        if (entry) return isUnpinned(entry) ? "unpinned" : "local";
+        return Object.hasOwn(advertiser, id) ? "nostr" : "none";
+      },
       setModelPathWhitelistFromIdentity: async (
-        models: Record<string, unknown>,
+        entries: Record<string, unknown>,
+        options: { merge?: boolean; remove?: readonly string[] } = {},
       ) => {
-        local = models;
-        return models;
+        const next: Record<string, unknown> = options.merge ? { ...local } : {};
+        for (const key of options.remove ?? []) delete next[key];
+        Object.assign(next, entries);
+        local = next;
+        return effective();
       },
     };
     const service = createModelService(
@@ -226,5 +249,55 @@ describe("/model-paths/policy over createModelService", () => {
     expect(afterClear.json().output.policy.routes[0].url).toBe(
       "https://advertiser.example/v1",
     );
+  });
+
+  it("pins, unpins and unsets one model without disturbing the others", async () => {
+    const { handler, service } = wire();
+    expect(service.getModelPathPolicySource(MODEL_ID).source).toBe("nostr");
+
+    const pinned = await call(handler, "PATCH", "/model-paths/policy", {
+      models: { "model-A": { routes: [{ url: "https://local-a.example/v1" }] } },
+    });
+    expect(pinned.status).toBe(200);
+
+    const unpinned = await call(handler, "PATCH", "/model-paths/policy", {
+      models: { "model-B": { unpinned: true } },
+    });
+    expect(unpinned.status).toBe(200);
+    expect(service.getModelPathPolicySource("model-A").source).toBe("local");
+    expect(service.getModelPathPolicySource("model-B").source).toBe("unpinned");
+    expect(service.getModelPathPolicySource(MODEL_ID).source).toBe("nostr");
+
+    const unset = await call(handler, "PATCH", "/model-paths/policy", {
+      models: {},
+      remove: ["model-A"],
+    });
+    expect(unset.status).toBe(200);
+    expect(service.getModelPathPolicySource("model-A").source).toBe("none");
+    expect(service.getModelPathPolicySource("model-B").source).toBe("unpinned");
+  });
+
+  it("reports an opt-out as local but not as a policy", async () => {
+    const { handler } = wire();
+    await call(handler, "PATCH", "/model-paths/policy", {
+      models: { [MODEL_ID]: { unpinned: true } },
+    });
+    const res = await call(handler, "GET", `/model-paths/policy?model=${MODEL_ID}`);
+    expect(res.json().output).toMatchObject({
+      source: "unpinned",
+      local: true,
+      policy: null,
+    });
+  });
+
+  it("rejects a malformed remove list", async () => {
+    const { handler } = wire();
+    for (const remove of ["model", [1], [""], [null]]) {
+      const res = await call(handler, "PATCH", "/model-paths/policy", {
+        models: {},
+        remove,
+      });
+      expect(res.status).toBe(400);
+    }
   });
 });

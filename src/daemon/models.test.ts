@@ -1073,19 +1073,38 @@ describe("createModelService local model-path policy", () => {
     local?: Record<string, unknown>;
     failOnSign?: Error;
   } = {}) {
-    const writes: Record<string, unknown>[] = [];
+    const writes: Array<{
+      entries: Record<string, unknown>;
+      options: { merge?: boolean; remove?: readonly string[] } | undefined;
+    }> = [];
+    // Mirrors the SDK's tier attribution: the local document decides per key,
+    // an opt-out shadows the advertiser without producing a policy, and
+    // without an identity there is no local tier at all.
+    const localDocument = () => (options.identityPubkey ? options.local ?? {} : {});
+    const entryFor = (document: Record<string, unknown>, id: string) =>
+      Object.hasOwn(document, id) ? document[id] : undefined;
+    const sourceFor = (id: string) => {
+      const local = entryFor(localDocument(), id);
+      if (local) return (local as { unpinned?: boolean }).unpinned === true ? "unpinned" : "local";
+      const advertised = entryFor(options.whitelist ?? {}, id);
+      if (!advertised) return "none";
+      return (advertised as { unpinned?: boolean }).unpinned === true ? "none" : "nostr";
+    };
     const service = createModelService(
       {
         getModelIdMappings: () => ({}),
         getModelPathWhitelist: () => options.whitelist ?? {},
         getIdentityPubkey: () => options.identityPubkey,
-        getLocalModelPathWhitelist: () => options.local ?? {},
+        getLocalModelPathWhitelist: () => localDocument(),
+        getLocalModelPathDocument: () => localDocument(),
+        getModelPathPolicySource: (id: string) => sourceFor(id),
         setModelPathWhitelistFromIdentity: async (
-          models: Record<string, unknown>,
+          entries: Record<string, unknown>,
+          writeOptions?: { merge?: boolean; remove?: readonly string[] },
         ) => {
           if (options.failOnSign) throw options.failOnSign;
-          writes.push(models);
-          return models;
+          writes.push({ entries, options: writeOptions });
+          return entries;
         },
       } as never,
       {} as never,
@@ -1160,7 +1179,7 @@ describe("createModelService local model-path policy", () => {
 
     await service.setLocalModelPaths({ [MODEL_ID]: localPolicy });
 
-    expect(writes).toEqual([{ [MODEL_ID]: localPolicy }]);
+    expect(writes).toEqual([{ entries: { [MODEL_ID]: localPolicy }, options: {} }]);
   });
 
   it("clears the local tier with an empty document without pretending it is policy", async () => {
@@ -1170,7 +1189,7 @@ describe("createModelService local model-path policy", () => {
 
     // `{}` is "no local document", not "a document that authorizes nothing";
     // the SDK removes the stored event so the advertiser applies again.
-    expect(writes).toEqual([{}]);
+    expect(writes).toEqual([{ entries: {}, options: {} }]);
   });
 
   it("rejects an invalid document before it reaches the signer", async () => {
@@ -1180,6 +1199,37 @@ describe("createModelService local model-path policy", () => {
       service.setLocalModelPaths({ [MODEL_ID]: { routes: [] } } as never),
     ).rejects.toThrow();
     expect(writes).toEqual([]);
+  });
+
+  it("passes per-model merge and removal through to the SDK", async () => {
+    const { service, writes } = makeService({ identityPubkey: "abc" });
+
+    await service.setLocalModelPaths(
+      { [MODEL_ID]: localPolicy },
+      { merge: true, remove: [OTHER_MODEL_ID] },
+    );
+
+    expect(writes).toEqual([
+      {
+        entries: { [MODEL_ID]: localPolicy },
+        options: { merge: true, remove: [OTHER_MODEL_ID] },
+      },
+    ]);
+  });
+
+  it("reports an opt-out as its own tier, distinct from no policy", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      whitelist: {},
+      local: { [MODEL_ID]: { unpinned: true } },
+    });
+
+    // The opt-out is local state, not a policy with no routes: routing treats
+    // both as unpinned, but only one is an operator decision.
+    expect(service.getModelPathPolicySource(MODEL_ID)).toEqual({
+      source: "unpinned",
+      policy: undefined,
+    });
   });
 });
 
