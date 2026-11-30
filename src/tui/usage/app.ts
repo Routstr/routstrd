@@ -6,7 +6,7 @@ import type { SessionsResult } from "./sessions-data.ts";
 import { truncateAnsi } from "./terminal.ts";
 import { getVisibleTabs } from "./constants.ts";
 import type { Tab } from "./types.ts";
-import { buildClientNaming, emptyClientNaming, fetchBalance, fetchClients, fetchMonthlyQuota, fetchNpubs, fetchStatus, fetchUsageSummary, hasAnyNpubs, isDaemonRunning, type BalanceInfo, type ClientInfo, type ClientNaming, type MonthlyQuota, type NpubEntry, type StatusInfo } from "./data.ts";
+import { buildClientNaming, emptyClientNaming, fetchBalance, fetchClients, fetchMonthlyQuota, fetchNpubs, fetchPaymentStats, fetchStatus, fetchUsageSummary, hasAnyNpubs, isDaemonRunning, type BalanceInfo, type ClientInfo, type ClientNaming, type MonthlyQuota, type NpubEntry, type StatusInfo } from "./data.ts";
 import {
   applyScrollToContent,
   clearPendingMotion,
@@ -177,15 +177,16 @@ export async function runUsageTui(): Promise<void> {
         // identity or config change.
         const wantsQuota = currentTab === "overview";
         // Fire all fetches concurrently — cuts the blocked window significantly.
-        const [newStats, newBalance, newStatus, newClients, newQuota] = await Promise.all([
+        const [newStats, newBalance, newStatus, newClients, newQuota, newPayments] = await Promise.all([
           fetchUsageSummary(requestedWindow),
           fetchBalance(),
           fetchStatus(),
           fetchClients(),
           wantsQuota ? fetchMonthlyQuota() : Promise.resolve(null),
+          fetchPaymentStats(requestedWindow),
         ]);
         if (newStats) {
-          const accepted = windowSelection.accept(requestedWindow, newStats);
+          const accepted = windowSelection.accept(requestedWindow, { ...newStats, payments: newPayments });
           if (accepted) stats = accepted;
         }
         if (newBalance) balance = newBalance;

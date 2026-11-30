@@ -29,7 +29,8 @@ import {
 import { receiveCashuToken } from "../wallet";
 import { inspectParkedTokens, recoverParkedTokens } from "../wallet/parked-tokens";
 import { getClientsFromStore } from "../../utils/clients";
-import { getUsageSummary, parseTimeWindow } from "./usage-summary";
+import { getTimeWindowStart, getUsageSummary, parseTimeWindow } from "./usage-summary";
+import { createUsageCalendar } from "./usage-calendar";
 import { applyDefaultOutputTokenLimit } from "./request-body";
 import {
   declaredBodyBytes,
@@ -197,6 +198,16 @@ async function readJsonBody(
     return JSON.parse(bodyText) as Record<string, unknown>;
   } catch {
     throw new WalletHttpError(400, "Invalid JSON body.");
+  }
+}
+
+function parseSummaryTimeZone(url: URL): string | undefined {
+  const requested = url.searchParams.get("timezone")?.trim();
+  if (!requested) return undefined;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: requested }).resolvedOptions().timeZone;
+  } catch {
+    throw new WalletHttpError(400, "Invalid 'timezone': expected an IANA timezone.");
   }
 }
 
@@ -833,6 +844,21 @@ export function createDaemonRequestHandler(deps: {
             walletState: "UNLOCKED",
           },
         };
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/wallet/payment-stats") {
+      await respond(res, async () => {
+        const timeZone = parseSummaryTimeZone(url);
+        if (!deps.walletClient.getCashuPaymentStats) {
+          throw new WalletHttpError(501, "Payment stats are not supported by this wallet client.");
+        }
+        const window = parseTimeWindow(url.searchParams.get("window"));
+        const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10) || 0;
+        const now = Date.now();
+        const start = getTimeWindowStart(window, now, tz, timeZone ? createUsageCalendar(timeZone) : undefined);
+        return { output: { ...await deps.walletClient.getCashuPaymentStats(start, now), window, start: start ?? null } };
       });
       return;
     }
@@ -2629,18 +2655,7 @@ export function createDaemonRequestHandler(deps: {
       try {
         const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10) || 0;
         const window = parseTimeWindow(url.searchParams.get("window"));
-        const requestedTimeZone = url.searchParams.get("timezone")?.trim();
-        let timeZone: string | undefined;
-        if (requestedTimeZone) {
-          try {
-            timeZone = new Intl.DateTimeFormat("en-US", {
-              timeZone: requestedTimeZone,
-            }).resolvedOptions().timeZone;
-          } catch {
-            sendJson(res, 400, { error: "Invalid 'timezone': expected an IANA timezone." });
-            return;
-          }
-        }
+        const timeZone = parseSummaryTimeZone(url);
         const npubFilter = url.searchParams.get("npub")?.trim();
         const clients = getClientsFromStore(deps.store);
         const clientFilter = npubFilter
@@ -2651,7 +2666,7 @@ export function createDaemonRequestHandler(deps: {
         const summary = await getUsageSummary(deps.usageTrackingDriver, clients, tz, clientFilter, window, timeZone);
         sendJson(res, 200, { output: summary });
       } catch (error) {
-        sendJson(res, 500, { error: toErrorMessage(error) });
+        respondWithError(res, error);
       }
       return;
     }
