@@ -565,41 +565,47 @@ describe("install.sh", () => {
     expect(readFileSync(join(installDir, "routstrd"), "utf8")).toContain("old");
   });
 
-  test("says why a staged binary could not run instead of reporting 'unknown'", async () => {
-    const dir = tempDir("routstrd-install-cannot-exec-");
-    const installDir = join(dir, "bin");
-    mkdirSync(installDir, { recursive: true });
-    writeFileSync(join(installDir, "routstrd"), "#!/bin/sh\necho old\n");
-    const asset = releaseArchiveName(VERSION, process.platform, process.arch);
-    // The payload cannot be exec'd at all -- what a glibc-only build does on a
-    // musl host, where /lib/ld-linux-*.so.1 does not exist. Reporting a version
-    // mismatch here sent users looking for a broken release.
-    const archive = buildArchive(dir, VERSION, { interpreter: "/nonexistent/ld-linux.so.1" });
-    const origin = serveFakeRelease({
-      asset,
-      archive,
-      checksums: `${sha256Hex(archive)}  ${asset}\n`,
+  for (const [platform, libc] of [["linux", "glibc"], ["linux", "musl"], ["darwin", ""]] as const) {
+    test(`reports the exec failure for ${platform} ${libc} without replacing the old binary`, async () => {
+      const dir = tempDir("routstrd-install-cannot-exec-");
+      const installDir = join(dir, "bin");
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(installDir, "routstrd"), "#!/bin/sh\necho old\n");
+      // --platform / --arch would skip the native version probe. Stub uname instead.
+      const uname = join(installDir, "uname");
+      writeFileSync(uname, `#!/bin/sh\ncase "$1" in -s) echo ${platform === "linux" ? "Linux" : "Darwin"};; -m) echo aarch64;; esac\n`, { mode: 0o755 });
+      const asset = releaseArchiveName(VERSION, platform, "arm64", libc || "glibc");
+      // The payload cannot be exec'd at all -- what a glibc-only build does on a
+      // musl host, where /lib/ld-linux-*.so.1 does not exist. Reporting a version
+      // mismatch here sent users looking for a broken release.
+      const archive = buildArchive(dir, VERSION, { interpreter: "/nonexistent/ld-linux.so.1" });
+      const origin = serveFakeRelease({
+        asset,
+        archive,
+        checksums: `${sha256Hex(archive)}  ${asset}\n`,
+      });
+
+      const result = await runInstallerAsync([
+        "--dir",
+        installDir,
+        "--api-base-url",
+        origin,
+        "--download-base-url",
+        `${origin}/dl`,
+      ], { PATH: `${installDir}:${process.env.PATH}`, ROUTSTRD_LIBC: libc });
+
+      expect(result.exitCode).not.toBe(0);
+      // The shell's own exec error is carried into the message. bash says "bad
+      // interpreter: No such file or directory", dash says "not found".
+      expect(result.stderr).toMatch(/could not run on this system \(exit \d+\)/);
+      expect(result.stderr).toMatch(/not found|bad interpreter/);
+      expect(result.stderr.includes("The glibc build needs")).toBe(libc === "glibc");
+      expect(result.stderr.includes("  apk add libstdc++")).toBe(libc === "musl");
+      expect(result.stderr).not.toContain("reported version");
+      // A binary that cannot run must not replace a working install.
+      expect(readFileSync(join(installDir, "routstrd"), "utf8")).toContain("old");
     });
-
-    const result = await runInstallerAsync([
-      "--dir",
-      installDir,
-      "--api-base-url",
-      origin,
-      "--download-base-url",
-      `${origin}/dl`,
-    ]);
-
-    expect(result.exitCode).not.toBe(0);
-    // The shell's own exec error is carried into the message. bash says "bad
-    // interpreter: No such file or directory", dash says "not found".
-    expect(result.stderr).toMatch(/could not run on this system \(exit \d+\)/);
-    expect(result.stderr).toMatch(/not found|bad interpreter/);
-    expect(result.stderr).toContain("musl");
-    expect(result.stderr).not.toContain("reported version");
-    // A binary that cannot run must not replace a working install.
-    expect(readFileSync(join(installDir, "routstrd"), "utf8")).toContain("old");
-  });
+  }
 
   test("accepts a staged binary that reports a v-prefixed version", async () => {
     const dir = tempDir("routstrd-install-vprefixed-binary-");

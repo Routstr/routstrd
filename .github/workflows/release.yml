@@ -129,7 +129,7 @@ jobs:
           docker run --rm \
             -e EXPECTED="$(bun -p "require('./package.json').version")" \
             -v "$PWD/build:/build:ro" \
-            alpine:3.20 sh -c '
+            alpine:3.20 sh -ec '
               apk add --no-cache libstdc++ >/dev/null
               test "$(/build/routstrd --version)" = "$EXPECTED"
               /build/routstrd --help >/dev/null
@@ -235,7 +235,7 @@ jobs:
             -e VERSION="${GITHUB_REF_NAME#v}" \
             -v "$PWD/serve:/serve:ro" \
             -v "$PWD/install.sh:/install.sh:ro" \
-            alpine:3.20 sh -c '
+            alpine:3.20 sh -ec '
               apk add --no-cache curl libstdc++ >/dev/null
               sh /install.sh --version "$VERSION" --dir /tmp/bin --download-base-url file:///serve
               test "$(/tmp/bin/routstrd --version)" = "$VERSION"

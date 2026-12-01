@@ -399,7 +399,7 @@ if [ "$PLATFORM_DETECTED" = 1 ] && [ "$ARCH_DETECTED" = 1 ]; then
       if [ "$LIBC_SUFFIX" = "-musl" ]; then
         say "The musl build links the C++ runtime. On Alpine:"
         say "  apk add libstdc++"
-      else
+      elif [ "$PLATFORM" = linux ]; then
         say "The glibc build needs a glibc system with a matching 64-bit userland, and"
         say "an install directory that is not mounted noexec. Android/Termux cannot run"
         say "it, and neither can a 32-bit userland behind a 64-bit kernel."

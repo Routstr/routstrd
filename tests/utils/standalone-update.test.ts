@@ -1,7 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import {
   chmodSync,
-  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -63,17 +62,17 @@ describe("releaseArchiveName", () => {
 });
 
 describe("detectLibc", () => {
-  test("only Linux can be musl", () => {
-    expect(detectLibc("darwin", "arm64")).toBe("glibc");
-    expect(detectLibc("linux", "riscv64")).toBe("glibc");
-  });
-
-  test("reports the host's C library", () => {
-    // The test host is whatever CI runs on; the result must agree with the
-    // loader the process itself is running against.
-    const muslLoader = process.arch === "arm64" ? "ld-musl-aarch64" : "ld-musl-x86_64";
-    const expected = existsSync(`/lib/${muslLoader}.so.1`) ? "musl" : "glibc";
-    expect(detectLibc()).toBe(expected);
+  test("selects the running libc rather than loaders installed on disk", () => {
+    const report = spyOn(process.report, "getReport");
+    try {
+      report.mockReturnValue({ header: { glibcVersionRuntime: "2.39" } });
+      expect(detectLibc("linux")).toBe("glibc");
+      report.mockReturnValue({ header: {} });
+      expect(detectLibc("linux")).toBe("musl");
+      expect(detectLibc("darwin")).toBe("glibc");
+    } finally {
+      report.mockRestore();
+    }
   });
 });
 
@@ -94,7 +93,7 @@ describe("release metadata", () => {
         ],
       })) as typeof fetch;
 
-    const release = await getLatestStandaloneRelease("linux", "x64", fetchImpl);
+    const release = await getLatestStandaloneRelease("linux", "x64", fetchImpl, {}, "glibc");
 
     expect(release.version).toBe("0.5.0");
     expect(release.archive.name).toBe("routstrd-v0.5.0-linux-x64.tar.gz");

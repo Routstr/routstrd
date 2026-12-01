@@ -4,7 +4,6 @@ import {
   closeSync,
   constants,
   copyFileSync,
-  existsSync,
   mkdtempSync,
   openSync,
   readSync,
@@ -66,28 +65,11 @@ function normalizeVersion(version: string): string {
 
 export type Libc = "glibc" | "musl";
 
-/**
- * musl's dynamic loader, per architecture. Its presence is what makes a Linux
- * host musl: a musl-linked binary cannot start without it, and a glibc host
- * never has it.
- */
-const MUSL_LOADERS: Record<string, string[]> = {
-  x64: ["/lib/ld-musl-x86_64.so.1", "/usr/lib/ld-musl-x86_64.so.1"],
-  arm64: ["/lib/ld-musl-aarch64.so.1", "/usr/lib/ld-musl-aarch64.so.1"],
-};
-
-/**
- * The C library this process runs against. Linux release archives carry the libc
- * in their name because musl and glibc builds are ABI-incompatible; macOS has a
- * single C library and no suffix.
- */
-export function detectLibc(
-  platform: NodeJS.Platform = process.platform,
-  arch: string = process.arch,
-): Libc {
-  if (platform !== "linux") return "glibc";
-  const loaders = MUSL_LOADERS[arch] ?? [];
-  return loaders.some((loader) => existsSync(loader)) ? "musl" : "glibc";
+/** Match the running Bun binary, even when both loaders are installed. */
+export function detectLibc(platform: NodeJS.Platform = process.platform): Libc {
+  if (platform !== "linux") return "glibc"; // macOS archives have no libc suffix.
+  const { header } = process.report.getReport() as { header: { glibcVersionRuntime?: string } };
+  return header.glibcVersionRuntime ? "glibc" : "musl";
 }
 
 /**
@@ -206,7 +188,7 @@ export async function getLatestStandaloneRelease(
   arch: string = process.arch,
   fetchImpl: typeof fetch = fetch,
   timeouts: UpdateTimeouts = {},
-  libc: Libc = detectLibc(platform, arch),
+  libc: Libc = detectLibc(platform),
 ): Promise<StandaloneRelease> {
   const release = await fetchOrThrow(
     RELEASES_API,
