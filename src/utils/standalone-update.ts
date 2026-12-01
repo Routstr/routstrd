@@ -63,10 +63,25 @@ function normalizeVersion(version: string): string {
   return version.replace(/^v/, "");
 }
 
+export type Libc = "glibc" | "musl";
+
+/** Match the running Bun binary, even when both loaders are installed. */
+export function detectLibc(platform: NodeJS.Platform = process.platform): Libc {
+  if (platform !== "linux") return "glibc"; // macOS archives have no libc suffix.
+  const { header } = process.report.getReport() as { header: { glibcVersionRuntime?: string } };
+  return header.glibcVersionRuntime ? "glibc" : "musl";
+}
+
+/**
+ * Release asset name for a platform/architecture/libc combination. `libc`
+ * defaults to glibc because that is what every archive before the musl builds
+ * was; callers that can do better pass detectLibc().
+ */
 export function releaseArchiveName(
   version: string,
   platform: NodeJS.Platform,
   arch: string,
+  libc: Libc = "glibc",
 ): string {
   if (platform !== "linux" && platform !== "darwin") {
     throw new Error(`Standalone updates are not supported on ${platform}.`);
@@ -74,7 +89,8 @@ export function releaseArchiveName(
   if (arch !== "x64" && arch !== "arm64") {
     throw new Error(`Standalone updates are not supported on ${platform}-${arch}.`);
   }
-  return `routstrd-v${normalizeVersion(version)}-${platform}-${arch}.tar.gz`;
+  const libcSuffix = platform === "linux" && libc === "musl" ? "-musl" : "";
+  return `routstrd-v${normalizeVersion(version)}-${platform}-${arch}${libcSuffix}.tar.gz`;
 }
 
 type FetchOptions = {
@@ -172,6 +188,7 @@ export async function getLatestStandaloneRelease(
   arch: string = process.arch,
   fetchImpl: typeof fetch = fetch,
   timeouts: UpdateTimeouts = {},
+  libc: Libc = detectLibc(platform),
 ): Promise<StandaloneRelease> {
   const release = await fetchOrThrow(
     RELEASES_API,
@@ -187,7 +204,7 @@ export async function getLatestStandaloneRelease(
     throw new Error("The latest GitHub Release has an invalid version tag.");
   }
 
-  const archiveName = releaseArchiveName(version, platform, arch);
+  const archiveName = releaseArchiveName(version, platform, arch, libc);
   const archive = release.assets.find((asset) => asset.name === archiveName);
   const checksums = release.assets.find((asset) => asset.name === "SHA256SUMS");
   if (!archive || !checksums) {

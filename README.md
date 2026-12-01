@@ -29,7 +29,8 @@ npm or running from source requires the [Bun](https://bun.sh) runtime.
 **Standalone binary (recommended):**
 
 Installs the standalone executable for Linux or macOS (x64 or arm64) into
-`$HOME/.local/bin`. No Bun, Node.js, or npm required.
+`$HOME/.local/bin`. No Bun, Node.js, or npm required. Linux archives come in
+glibc and musl flavours, and the installer picks the one your system can run.
 
 ```sh
 curl -fsSL https://github.com/Routstr/routstrd/releases/latest/download/install.sh | sh
@@ -47,12 +48,26 @@ The installer downloads the release archive, verifies it against the release
 `SHA256SUMS`, and only replaces an existing `routstrd` once the checksum matches
 and the extracted binary reports the expected version.
 
+Standalone archives are native executables, not scripts: a glibc build cannot
+start on musl and vice versa, so Linux archives are published for both (the
+musl one is suffixed `-musl`) and the installer detects which to fetch. On
+Alpine, install the C++ runtime the musl build links against first:
+
+```sh
+apk add libstdc++
+```
+
+Neither flavour runs on Android/Termux, on a 32-bit userland behind a 64-bit
+kernel, or from a directory mounted `noexec`; use `bun install -g routstrd`
+there.
+
 <details>
 <summary>Manual install</summary>
 
-Download the archive for your operating system and architecture from the
-[latest GitHub Release](https://github.com/Routstr/routstrd/releases/latest).
-Release archives are available for Linux and macOS on x64 and arm64.
+Download the archive for your operating system, architecture, and C library from
+the [latest GitHub Release](https://github.com/Routstr/routstrd/releases/latest).
+Release archives are available for Linux (glibc and musl) and macOS, on x64 and
+arm64; musl archives are named `routstrd-v<version>-linux-<arch>-musl.tar.gz`.
 
 ```sh
 grep "routstrd-v0.4.9-linux-x64.tar.gz" SHA256SUMS | shasum -a 256 -c -
@@ -649,12 +664,13 @@ not part of `bun test`.
 
 1. Set a new `package.json` version and commit it. The release tag must be the
    same version prefixed with `v`, and the tag must not already exist.
-2. Push the tag. The release workflow runs lint and tests, builds Linux and
-   macOS executables for x64 and arm64, smoke-tests them, verifies the archives
-   through `install.sh` itself, and publishes the archives with `SHA256SUMS` and
-   `install.sh`. It also publishes `routstrd` to npm via trusted publishing
-   (OIDC, no token), skipping gracefully if that version already exists.
-3. Verify all four archives and `install.sh` appear in the GitHub Release and
+2. Push the tag. The release workflow runs lint and tests, builds Linux (glibc
+   and musl) and macOS executables for x64 and arm64, smoke-tests them, verifies
+   the archives through `install.sh` itself, and publishes the archives with
+   `SHA256SUMS` and `install.sh`. It also publishes `routstrd` to npm via trusted
+   publishing (OIDC, no token), skipping gracefully if that version already
+   exists.
+3. Verify all six archives and `install.sh` appear in the GitHub Release and
    validate each checksum before announcing it.
 4. In disposable environments for each platform, test `--version`, `--help`,
    foreground startup failure, and background `start`, `status`, and `stop`

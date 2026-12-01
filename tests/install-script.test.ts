@@ -42,7 +42,7 @@ function sha256Hex(bytes: Uint8Array): string {
 function buildArchive(
   dir: string,
   version: string,
-  options: { machO?: boolean } = {},
+  options: { machO?: boolean; interpreter?: string } = {},
 ): Uint8Array {
   const stage = join(dir, "stage");
   const archivePath = join(dir, "archive.tar.gz");
@@ -56,7 +56,9 @@ function buildArchive(
           Buffer.from([0xcf, 0xfa, 0xed, 0xfe]),
           Buffer.from(`\n${version}\n`),
         ])
-      : `#!/bin/sh\necho ${version}\n`,
+      : // A non-existent interpreter makes exec fail with ENOENT, the same way a
+        // glibc binary fails on musl (no /lib/ld-linux-*.so.1).
+        `#!${options.interpreter ?? "/bin/sh"}\necho ${version}\n`,
   );
   Bun.spawnSync([
     "sh",
@@ -107,6 +109,20 @@ function serveFakeRelease(options: FakeReleaseOptions = {}): string {
   servers.push(server);
   const origin = `http://127.0.0.1:${server.port}`;
   return origin;
+}
+
+/**
+ * Puts an `ldd` stub first on PATH so install.sh's C-library detection can be
+ * driven from the test instead of from the host. `output` may contain real
+ * newlines, which the stub reproduces: `ldd --version` prints several lines and
+ * install.sh must read only the first.
+ */
+function stubLdd(dir: string, output: string): string {
+  const bin = join(dir, "ldd-stub");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "ldd"), `#!/bin/sh\nprintf '%b\\n' ${JSON.stringify(output)}\n`);
+  chmodSync(join(bin, "ldd"), 0o755);
+  return bin;
 }
 
 function runInstaller(args: string[], env: Record<string, string> = {}) {
@@ -204,6 +220,128 @@ describe("install.sh", () => {
         );
       }
     }
+  });
+
+  test("resolves the musl archive for Linux when --libc says so", () => {
+    for (const arch of ARCHS) {
+      const result = runInstaller([
+        "--print-asset",
+        "--version",
+        VERSION,
+        "--platform",
+        "linux",
+        "--arch",
+        arch,
+        "--libc",
+        "musl",
+      ]);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString().trim()).toBe(
+        releaseArchiveName(VERSION, "linux", arch, "musl"),
+      );
+    }
+  });
+
+  test("detects the host C library when --libc is not given", () => {
+    const cases = [
+      { ldd: "musl libc (x86_64)\nVersion 1.2.5", musl: true },
+      { ldd: "ldd (GNU libc) 2.39", musl: false },
+    ];
+    for (const { ldd, musl } of cases) {
+      const dir = tempDir("routstrd-install-libc-");
+      const bin = stubLdd(dir, ldd);
+      const result = runInstaller(
+        ["--print-asset", "--version", VERSION, "--platform", "linux", "--arch", "x64"],
+        { PATH: `${bin}:${process.env.PATH}` },
+      );
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.toString().trim()).toBe(
+        releaseArchiveName(VERSION, "linux", "x64", musl ? "musl" : "glibc"),
+      );
+    }
+  });
+
+  test("falls back to the loader when ldd prints nothing recognisable", () => {
+    // BusyBox ldd prints neither "musl" nor "GNU". No musl loader exists on the
+    // CI host, so the fallback must land on glibc rather than guessing musl.
+    const dir = tempDir("routstrd-install-libc-busybox-");
+    const bin = stubLdd(dir, "BusyBox v1.36.1 multi-call binary.");
+    const result = runInstaller(
+      ["--print-asset", "--version", VERSION, "--platform", "linux", "--arch", "x64"],
+      { PATH: `${bin}:${process.env.PATH}` },
+    );
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString().trim()).toBe(
+      releaseArchiveName(VERSION, "linux", "x64", "glibc"),
+    );
+  });
+
+  test("rejects --libc for macOS and unknown libcs", () => {
+    const darwin = runInstaller([
+      "--print-asset",
+      "--version",
+      VERSION,
+      "--platform",
+      "darwin",
+      "--arch",
+      "arm64",
+      "--libc",
+      "musl",
+    ]);
+    expect(darwin.exitCode).not.toBe(0);
+    expect(darwin.stderr.toString()).toContain("Linux releases only");
+
+    const unknown = runInstaller([
+      "--print-asset",
+      "--version",
+      VERSION,
+      "--platform",
+      "linux",
+      "--arch",
+      "x64",
+      "--libc",
+      "uclibc",
+    ]);
+    expect(unknown.exitCode).not.toBe(0);
+    expect(unknown.stderr.toString()).toContain("expected glibc or musl");
+  });
+
+  test("downloads the musl archive on a musl host", async () => {
+    const dir = tempDir("routstrd-install-musl-host-");
+    const installDir = join(dir, "bin");
+    const bin = stubLdd(dir, "musl libc (aarch64)\nVersion 1.2.5");
+    // Only the musl asset is served, so a glibc name would 404. --platform and
+    // --arch are pinned because the host running the test is not the host being
+    // installed for; libc detection still runs.
+    const asset = releaseArchiveName(VERSION, "linux", "x64", "musl");
+    const archive = buildArchive(dir, VERSION);
+    const origin = serveFakeRelease({
+      asset,
+      archive,
+      checksums: `${sha256Hex(archive)}  ${asset}\n`,
+    });
+
+    const result = await runInstallerAsync(
+      [
+        "--version",
+        VERSION,
+        "--platform",
+        "linux",
+        "--arch",
+        "x64",
+        "--dir",
+        installDir,
+        "--api-base-url",
+        `${origin}/broken`,
+        "--download-base-url",
+        `${origin}/dl`,
+      ],
+      { PATH: `${bin}:${process.env.PATH}` },
+    );
+
+    expect(result.stderr).toContain("Installing routstrd v9.9.9 (linux-x64-musl)");
+    expect(result.exitCode).toBe(0);
+    expect(statSync(join(installDir, "routstrd")).isFile()).toBe(true);
   });
 
   test("accepts a v-prefixed version", () => {
@@ -426,6 +564,48 @@ describe("install.sh", () => {
     // The previous install must survive a rejected update.
     expect(readFileSync(join(installDir, "routstrd"), "utf8")).toContain("old");
   });
+
+  for (const [platform, libc] of [["linux", "glibc"], ["linux", "musl"], ["darwin", ""]] as const) {
+    test(`reports the exec failure for ${platform} ${libc} without replacing the old binary`, async () => {
+      const dir = tempDir("routstrd-install-cannot-exec-");
+      const installDir = join(dir, "bin");
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(installDir, "routstrd"), "#!/bin/sh\necho old\n");
+      // --platform / --arch would skip the native version probe. Stub uname instead.
+      const uname = join(installDir, "uname");
+      writeFileSync(uname, `#!/bin/sh\ncase "$1" in -s) echo ${platform === "linux" ? "Linux" : "Darwin"};; -m) echo aarch64;; esac\n`, { mode: 0o755 });
+      const asset = releaseArchiveName(VERSION, platform, "arm64", libc || "glibc");
+      // The payload cannot be exec'd at all -- what a glibc-only build does on a
+      // musl host, where /lib/ld-linux-*.so.1 does not exist. Reporting a version
+      // mismatch here sent users looking for a broken release.
+      const archive = buildArchive(dir, VERSION, { interpreter: "/nonexistent/ld-linux.so.1" });
+      const origin = serveFakeRelease({
+        asset,
+        archive,
+        checksums: `${sha256Hex(archive)}  ${asset}\n`,
+      });
+
+      const result = await runInstallerAsync([
+        "--dir",
+        installDir,
+        "--api-base-url",
+        origin,
+        "--download-base-url",
+        `${origin}/dl`,
+      ], { PATH: `${installDir}:${process.env.PATH}`, ROUTSTRD_LIBC: libc });
+
+      expect(result.exitCode).not.toBe(0);
+      // The shell's own exec error is carried into the message. bash says "bad
+      // interpreter: No such file or directory", dash says "not found".
+      expect(result.stderr).toMatch(/could not run on this system \(exit \d+\)/);
+      expect(result.stderr).toMatch(/not found|bad interpreter/);
+      expect(result.stderr.includes("The glibc build needs")).toBe(libc === "glibc");
+      expect(result.stderr.includes("  apk add libstdc++")).toBe(libc === "musl");
+      expect(result.stderr).not.toContain("reported version");
+      // A binary that cannot run must not replace a working install.
+      expect(readFileSync(join(installDir, "routstrd"), "utf8")).toContain("old");
+    });
+  }
 
   test("accepts a staged binary that reports a v-prefixed version", async () => {
     const dir = tempDir("routstrd-install-vprefixed-binary-");

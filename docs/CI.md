@@ -21,23 +21,29 @@ Jobs:
 - **`validate`** — `bun install --frozen-lockfile`, then (on a tag) asserts the
   tag equals `v` + `package.json` version, then `bun run lint` (`tsc --noEmit`)
   and `bun test`.
-- **`build`** — a 4-way matrix that compiles standalone executables with
+- **`build`** — a 6-way matrix that compiles standalone executables with
   `bun build --compile` and smoke-tests each one (`--version`, `--help`):
 
   | runner | target | platform-arch |
   | --- | --- | --- |
   | `ubuntu-24.04` | `bun-linux-x64` | `linux-x64` |
   | `ubuntu-24.04-arm` | `bun-linux-arm64` | `linux-arm64` |
+  | `ubuntu-24.04` | `bun-linux-x64-musl` | `linux-x64-musl` |
+  | `ubuntu-24.04-arm` | `bun-linux-arm64-musl` | `linux-arm64-musl` |
   | `macos-15-intel` | `bun-darwin-x64` | `darwin-x64` |
   | `macos-15` | `bun-darwin-arm64` | `darwin-arm64` |
 
-  Each binary is packed into `routstrd-v<version>-<platform>-<arch>.tar.gz` and
-  uploaded as a build artifact.
+  Each binary is packed into
+  `routstrd-v<version>-<platform>-<arch>[-musl].tar.gz` and uploaded as a build
+  artifact. The musl targets are cross-compiled on glibc runners, so a musl
+  artifact cannot start there; those rows smoke-test it inside `alpine:3.20`
+  with `libstdc++` installed, which is where it actually runs.
 - **`publish-npm`** — tag-gated, `needs: [validate, build]`. Publishes to npm
   with provenance (see below). Skips gracefully if that version already exists.
 - **`release`** — tag-gated, `needs: build`. Collects the artifacts, writes
   `SHA256SUMS`, smoke-tests `install.sh` against the just-built Linux-x64 archive
-  over a local HTTP server, then creates the GitHub Release with the four
+  over a local HTTP server and again inside `alpine:3.20` (where libc detection
+  must select the `-musl` archive), then creates the GitHub Release with the six
   archives, `SHA256SUMS`, and `install.sh`.
 
 ## Cutting a release
@@ -54,7 +60,7 @@ equal `v` + `package.json` version (the tag must not already exist — the relea
 job uses `gh release create --verify-tag`).
 
 After it finishes, confirm `routstrd@<version>` is on npm (`latest`) and that
-the GitHub Release has all four archives plus `install.sh`.
+the GitHub Release has all six archives plus `install.sh`.
 
 ## npm publishing (OIDC trusted publishing)
 
