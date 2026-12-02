@@ -1,5 +1,5 @@
 import { readFile, writeFile, rename } from "node:fs/promises";
-import type { RequestLifecycleDriver } from "@routstr/sdk";
+import type { RequestLifecycleDriver } from "@routstr/sdk/bun";
 
 /** The PID lock guarantees one daemon per DB. Never reconcile unrelated SDK owners. */
 export async function initializeDaemonLifecycle(

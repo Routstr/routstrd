@@ -8,7 +8,7 @@ import { createMemoryUsageTrackingDriver } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";
 import { parseMaxRequestBytes, resolveMaxRequestBytes } from "./request-body-limit";
 import { DEFAULT_MAX_REQUEST_BYTES } from "../../utils/config";
-import { parseCoreError } from "@routstr/sdk";
+import { parseCoreError } from "@routstr/sdk/bun";
 
 const CAP = 1024;
 const resources: Array<{ server: Server; dir: string }> = [];

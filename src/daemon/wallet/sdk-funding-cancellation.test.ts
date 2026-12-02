@@ -3,7 +3,7 @@ const restorers: Array<{ mockRestore(): void }> = [];
 const vi = { fn: mock, spyOn: ((...args: any[]) => {
   const spy = (spyOn as any)(...args); restorers.push(spy); return spy;
 }) as typeof spyOn, restoreAllMocks: () => { for (const spy of restorers.splice(0)) spy.mockRestore(); } };
-import { RoutstrClient, BalanceManager, noopLogger } from "@routstr/sdk";
+import { RoutstrClient, BalanceManager, noopLogger } from "@routstr/sdk/bun";
 import { createMemoryDriver, createSdkStore, createStorageAdapterFromStore, createDiscoveryAdapterFromStore } from "@routstr/sdk/storage";
 import type { WalletAdapter } from "@routstr/sdk/wallet";
 

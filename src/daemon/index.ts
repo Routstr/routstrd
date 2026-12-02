@@ -5,14 +5,18 @@ import {
   MintDiscovery,
   createStorageAdapterFromStore,
   createSdkStore,
-} from "@routstr/sdk";
-// ModelManager must come from the bun entrypoint so persistent Nostr event
-// storage (eventStoreDbPath) gets its SQLite-backed factory. The default
-// "@routstr/sdk" export is browser-safe and throws without that factory
-// (SDK 0.3.7+ browser-safe entrypoint split).
+} from "@routstr/sdk/bun";
+// Every SDK value the daemon constructs or matches comes from the bun
+// entrypoint. The SDK is built with tsup `splitting: false`, so each
+// entrypoint carries its own copy of every class; importing RoutstrClient from
+// the root while taking ModelManager or the Enclava transport from /bun would
+// put two copies of each class in one process, and the client would be checked
+// against a different copy than the transport it is handed. ModelManager
+// here is BunModelManager, which gives persistent Nostr event storage
+// (eventStoreDbPath) its SQLite-backed factory.
 import { ModelManager, createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
-import type { SdkLogger } from "@routstr/sdk";
+import type { SdkLogger } from "@routstr/sdk/bun";
 import {
   CONFIG_DIR,
   DB_PATH,
@@ -59,7 +63,7 @@ import { createModelService } from "./models";
 import { createDaemonRequestHandler } from "./http";
 import { FileRequestResponseLogSink } from "./request-response-log-sink";
 import { formatModelRefreshSummary, refreshModelsAndIntegrations } from "../integrations";
-import { RoutstrClient } from "@routstr/sdk";
+import { RoutstrClient } from "@routstr/sdk/bun";
 import { mkdirSync } from "fs";
 import { dirname } from "path";
 import {

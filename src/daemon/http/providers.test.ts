@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "events";
-import { createSdkStore } from "@routstr/sdk";
+import { createSdkStore } from "@routstr/sdk/bun";
 import {
   createMemoryDriver,
   createShardedDiscoveryAdapter,

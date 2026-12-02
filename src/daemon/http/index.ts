@@ -11,8 +11,8 @@ import {
   shouldTrackRequestLifecycle,
   InsufficientBalanceError,
   ProviderManager,
-} from "@routstr/sdk";
-import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk";
+} from "@routstr/sdk/bun";
+import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";

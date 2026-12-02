@@ -7,7 +7,7 @@ import {
   beginRequestLifecycle,
   InsufficientBalanceError,
   type RequestLifecycleDriver,
-} from "@routstr/sdk";
+} from "@routstr/sdk/bun";
 import { createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
 import { createMemoryUsageTrackingDriver } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";

@@ -33,7 +33,7 @@ import {
   hasUsableTokenRates,
   WARM_COST_BASKET,
   type ModelSatsPricing,
-} from "@routstr/sdk";
+} from "@routstr/sdk/bun";
 
 /** Per-route pricing as advertised on `GET /v1/models/paths` (sats per token). */
 export interface ModelPathPricing {
