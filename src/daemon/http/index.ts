@@ -2851,7 +2851,7 @@ export function createDaemonRequestHandler(deps: {
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        mode: deps.mode,
+        mode: deps.mode === "apikeys" ? "apikeys" : undefined,
         usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
         sdkStore: deps.store,
         providerManager: deps.providerManager,
