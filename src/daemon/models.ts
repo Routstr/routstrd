@@ -83,11 +83,7 @@ export function createModelService(
   providerManager: ProviderManager,
   store: SdkStore,
   mintDiscovery?: MintDiscovery,
-  deps: {
-    fetchNodeModelPaths?: NodeModelPathsFetcher;
-    /** Runs after every provider refresh (startup and each 21-minute pass). */
-    onProvidersRefreshed?: () => Promise<void>;
-  } = {},
+  deps: { fetchNodeModelPaths?: NodeModelPathsFetcher } = {},
 ) {
   const fetchNodeModelPaths =
     deps.fetchNodeModelPaths ?? getNodeModelPathsForModel;
@@ -831,17 +827,6 @@ export function createModelService(
     console.log(
       `Provider refresh complete: ${providers.length} total, ${reviewedDisabled?.length ?? store.getState().disabledProviders?.length ?? 0} review-disabled`,
     );
-
-    // Pinned origins' signed identities are part of discovery state; reload
-    // them whenever the provider list does, so request-time checks never
-    // consult stale listings. A priming failure is logged, never fatal.
-    if (deps.onProvidersRefreshed) {
-      try {
-        await deps.onProvidersRefreshed();
-      } catch (error) {
-        console.error("Post-refresh Enclava priming failed:", error);
-      }
-    }
   };
 
   return {

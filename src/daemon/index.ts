@@ -16,6 +16,7 @@ import {
 // (eventStoreDbPath) its SQLite-backed factory.
 import { ModelManager, createBunSqliteRequestLifecycleDriver, createEnclavaTransport, loadEnclavaTrust } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
+import { primeEnclavaOrLog as runPrimingOrLog, primeEnclavaProviders as reportPriming } from "./enclava";
 import type { SdkLogger } from "@routstr/sdk/bun";
 import {
   CONFIG_DIR,
@@ -167,21 +168,24 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     ? createEnclavaTransport({ pins: enclavaTrust, modelManager, discoveryAdapter })
     : undefined;
   // Priming appraises nothing over a socket: it loads the signed identity
-  // each pinned origin must present later. Only meaningful with pins. The
-  // client is constructed after the wallet; every refresh pass runs after
-  // startup, so it is bound by then.
-  let refundClient: RoutstrClient;
+  // each pinned origin must present at request time, without which `required`
+  // would refuse every request to a pinned origin. Only meaningful with pins.
+  // The client is constructed after the wallet, which is after this point in
+  // startup; every caller runs after startup, so an unassigned client here
+  // would be a wiring bug, not a normal state, and is reported rather than
+  // hidden behind a silent return.
+  let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
-    ? async (): Promise<void> => {
-        if (!refundClient) return;
-        const results = await refundClient.primeEnclavaProviders();
-        for (const [origin, result] of results) {
-          if (result.status === "rejected") {
-            daemonSdkLogger.warn(`Enclava identity for ${origin} not available: ${String(result.reason)}`);
-          }
-        }
+    ? () => {
+        // The client is constructed after the wallet, later in startup; every
+        // caller runs after startup, so an unassigned client here would be a
+        // wiring bug, not a normal state, and is reported rather than hidden.
+        if (!refundClient) throw new Error("Enclava priming requested before the client exists");
+        return reportPriming(() => refundClient!.primeEnclavaProviders(), daemonSdkLogger);
       }
     : undefined;
+  const primeEnclavaOrLog = (phase: string) =>
+    runPrimingOrLog(primeEnclavaProviders, logger, phase);
 
   const {
     ensureProvidersBootstrapped,
@@ -190,9 +194,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     getModelProviders,
     getModelPaths,
     refreshProvidersAndModels,
-  } = createModelService(modelManager, providerManager, store, mintDiscovery, {
-    ...(primeEnclavaProviders ? { onProvidersRefreshed: primeEnclavaProviders } : {}),
-  });
+  } = createModelService(modelManager, providerManager, store, mintDiscovery);
 
   // The daemon may be launched directly (or by an older/global CLI), so do
   // not rely on the parent command having stopped the external wallet first.
@@ -286,6 +288,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
         : {}),
     },
   );
+  if (!refundClient) throw new Error("unreachable: client just constructed");
 
   // Wallet startup has acquired the process PID lock. Only its owner may
   // interrupt the previous daemon instance's unfinished rows.
@@ -385,6 +388,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     } catch (error) {
       logger.error("Scheduled model refresh failed:", error);
     }
+    // Pinned identities are discovery state: reload them with the models so
+    // request-time checks never consult a stale listing.
+    await primeEnclavaOrLog("scheduled refresh");
   };
 
   /**
@@ -570,6 +576,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
           ),
         );
       })
+      .then(() => primeEnclavaOrLog("startup"))
       .catch((error) => {
         logger.error("Initial model refresh failed:", error);
         // Still start the jobs even if initial refresh fails
