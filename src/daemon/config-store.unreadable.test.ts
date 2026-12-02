@@ -130,7 +130,7 @@ describe("loadDaemonConfig (F1)", () => {
     expect(rewritten.provider).toBe("https://p.example");
   });
 
-  test("(d) two reads after a runtime corrupt edit return the same cached error with one disk read; a save clears it", async () => {
+  test("(d) two reads after a runtime corrupt edit return the same cached instance; a save clears it", async () => {
     readCount = { n: 0 };
     const counter = readCount;
     const { store, file } = await freshStore();
@@ -140,15 +140,32 @@ describe("loadDaemonConfig (F1)", () => {
     const firstError = captureUnreadable(store, () => store.loadDaemonConfigSync());
     expect(counter.n).toBe(1);
     const secondError = captureUnreadable(store, () => store.loadDaemonConfigSync());
-    // One clear error repeated, not a re-read and not a fresh instance.
+    // One clear error repeated: the file was re-read (recovery must stay
+    // possible) but the failure is the same instance, so a background job
+    // logs it once.
     expect(secondError).toBe(firstError);
     expect(store.cachedConfigError()).toBe(firstError);
-    expect(counter.n).toBe(1); // unchanged: the second call served the cache
+    expect(counter.n).toBe(2);
     // Fixing the file (or an admin save) must make the next read parse again.
     store.saveDaemonConfig({ port: 8008, host: "127.0.0.1", provider: null });
     expect(store.cachedConfigError()).toBeUndefined();
     expect(store.loadDaemonConfigSync().port).toBe(8008);
     expect(readdirSync(join(file, "..")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("an operator who fixes the file recovers without a restart", async () => {
+    const { store, file } = await freshStore();
+    writeFileSync(file, "{ not json");
+    const first = captureUnreadable(store, () => store.loadDaemonConfigSync());
+    writeFileSync(file, JSON.stringify({ port: 9002 }));
+    expect(store.loadDaemonConfigSync().port).toBe(9002);
+    expect(store.cachedConfigError()).toBeUndefined();
+    // A second, distinct corruption is a new instance: log-once must not
+    // become log-never for a background job that keys on identity.
+    writeFileSync(file, "{ also not json");
+    const second = captureUnreadable(store, () => store.loadDaemonConfigSync());
+    expect(second).not.toBe(first);
+    expect(store.cachedConfigError()).toBe(second);
   });
 });
 

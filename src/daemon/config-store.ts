@@ -31,7 +31,7 @@ export class ConfigUnreadableError extends Error {
   constructor(path: string, cause: unknown) {
     super(
       `Daemon config at ${path} exists but could not be read: ${cause instanceof Error ? cause.message : String(cause)}. ` +
-        "Fix or remove the file; the daemon will not start with defaults over it.",
+        "Fix or remove the file; the daemon will not fall back to defaults over it.",
     );
     this.name = "ConfigUnreadableError";
     this.path = path;
@@ -43,10 +43,10 @@ const isErrno = (error: unknown, code: string): boolean =>
   typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
 
 /**
- * Cached read failure, if the last read failed. Only failures are cached: a
- * successful read must still see the operator's runtime edits, so it clears
- * this and re-reads next time. A successful save also clears it, since the
- * written file parses by construction.
+ * Cached read failure, if the last read failed. Every load still reads the
+ * file: a failed read re-throws this same instance, a successful read clears
+ * it, and a successful save clears it since the written file parses by
+ * construction.
  */
 let unreadable: ConfigUnreadableError | undefined;
 
@@ -157,16 +157,18 @@ export function envConfigOverrides(): Partial<RoutstrdConfig> {
 }
 
 /**
- * Read and validate the daemon config. While a failure is cached, that same
- * error is served without touching disk (per-request callers must not re-read
- * a file known to be bad); a successful read or save clears the cache.
- * ENOENT (first run, or the file removed between the existence check and the
- * read) yields defaults. Any other read or parse failure, or a config the
- * validator refuses, throws `ConfigUnreadableError` — never a silent fallback
- * to defaults.
+ * Read and validate the daemon config. ENOENT (first run, or the file removed
+ * between the existence check and the read) yields defaults. Any other read
+ * or parse failure, or a config the validator refuses, throws
+ * `ConfigUnreadableError` — never a silent fallback to defaults.
+ *
+ * The read is always attempted: while a failure is cached, a failed read
+ * re-throws that same instance (so a background job logs it once) and a
+ * successful one clears it, so an operator who fixes the file recovers
+ * without a restart. The config editors need this: they load before they
+ * save, so a cache that short-circuited the read could never be cleared.
  */
 export async function loadDaemonConfig(): Promise<RoutstrdConfig> {
-  if (unreadable) throw unreadable;
   try {
     if (existsSync(CONFIG_FILE)) {
       repairConfigPermissions();
@@ -177,14 +179,12 @@ export async function loadDaemonConfig(): Promise<RoutstrdConfig> {
     }
   } catch (error) {
     if (isErrno(error, "ENOENT")) return withDefaults();
-    unreadable = wrapUnreadable(error);
-    throw unreadable;
+    throw rememberUnreadable(error);
   }
   return withDefaults();
 }
 
 export function loadDaemonConfigSync(): RoutstrdConfig {
-  if (unreadable) throw unreadable;
   try {
     if (existsSync(CONFIG_FILE)) {
       repairConfigPermissions();
@@ -195,15 +195,16 @@ export function loadDaemonConfigSync(): RoutstrdConfig {
     }
   } catch (error) {
     if (isErrno(error, "ENOENT")) return withDefaults();
-    unreadable = wrapUnreadable(error);
-    throw unreadable;
+    throw rememberUnreadable(error);
   }
   return withDefaults();
 }
 
-function wrapUnreadable(error: unknown): ConfigUnreadableError {
-  if (error instanceof ConfigUnreadableError) return error;
-  return new ConfigUnreadableError(CONFIG_FILE, error);
+/** Cache a read failure and return the instance to throw: the existing one if present. */
+function rememberUnreadable(error: unknown): ConfigUnreadableError {
+  if (unreadable) return unreadable;
+  unreadable = error instanceof ConfigUnreadableError ? error : new ConfigUnreadableError(CONFIG_FILE, error);
+  return unreadable;
 }
 
 /**
