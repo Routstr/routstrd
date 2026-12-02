@@ -19,6 +19,7 @@ import {
   SOCKET_PATH,
   PID_FILE,
   REQUEST_RESPONSE_LOGS_DIR,
+  type RoutstrdConfig,
 } from "../utils/config";
 import { logger } from "../utils/logger";
 import { createUpdateCheckJob } from "./update-check-job";
@@ -45,7 +46,7 @@ function startupProgress(message: string): void {
 }
 
 import { parseArgs } from "./args";
-import { ensureDirs, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "./config-store";
+import { ConfigUnreadableError, ensureDirs, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "./config-store";
 import {
   createBunSqliteDriver,
   createBunSqliteUsageTrackingDriver,
@@ -186,8 +187,28 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // Uses a getter that reads config from disk each cycle, so
   // CLI changes take effect immediately without a daemon restart.
 
+  // Background jobs read config on every tick. A file the operator broke at
+  // runtime must not kill the daemon: log it once and skip the tick, until a
+  // successful read or save clears the cached failure.
+  let loggedConfigError: ConfigUnreadableError | undefined;
+  const readConfigForBackgroundJob = (job: string): RoutstrdConfig | undefined => {
+    try {
+      return loadDaemonConfigSync();
+    } catch (error) {
+      if (!(error instanceof ConfigUnreadableError)) throw error;
+      if (loggedConfigError !== error) {
+        loggedConfigError = error;
+        logger.error(`Skipping ${job}: ${error.message}`);
+      }
+      return undefined;
+    }
+  };
+
   const getAutoRefillConfig = (): AutoRefillConfig | undefined => {
-    const cfg = loadDaemonConfigSync();
+    const cfg = readConfigForBackgroundJob("auto-refill");
+    // Unreadable config: no auto-refill this cycle. Never spend against a
+    // config the daemon cannot parse.
+    if (cfg === undefined) return undefined;
     if (cfg.nwc?.autoRefill?.enabled && cfg.nwc?.connectionString) {
       return {
         threshold: cfg.nwc.autoRefill.threshold,
@@ -273,7 +294,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     enabled: boolean;
     intervalMs: number;
   } => {
-    const autoRefresh = loadDaemonConfigSync().autoRefresh;
+    const autoRefresh = readConfigForBackgroundJob("provider refresh")?.autoRefresh;
     const intervalMs =
       typeof autoRefresh?.intervalMs === "number" && autoRefresh.intervalMs > 0
         ? autoRefresh.intervalMs
@@ -421,7 +442,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // Low-frequency background update check. It only caches the answer in
   // update-state.json for the CLI/TUI to read; it never installs anything.
   const updateCheckJob = createUpdateCheckJob({
-    enabled: () => loadDaemonConfigSync().updateCheck !== false,
+    enabled: () => readConfigForBackgroundJob("update check")?.updateCheck !== false,
   });
 
   let walletDisposePromise: Promise<void> | undefined;

@@ -12,10 +12,61 @@ import {
   CONFIG_DIR,
   CONFIG_FILE,
   DEFAULT_CONFIG,
+  validateEnclavaConfig,
   type RoutstrdConfig,
 } from "../utils/config";
 import { logger } from "../utils/logger";
 import { parseMaxRequestBytes } from "./http/request-body-limit";
+
+/**
+ * The config file exists but cannot be read or parsed. Thrown by both loaders
+ * instead of falling back to defaults: a daemon that "recovers" with defaults
+ * would write them back over the operator's file (F1). Carries the path and
+ * the underlying cause so startup can print an actionable message.
+ */
+export class ConfigUnreadableError extends Error {
+  readonly path: string;
+  readonly cause: unknown;
+
+  constructor(path: string, cause: unknown) {
+    super(
+      `Daemon config at ${path} exists but could not be read: ${cause instanceof Error ? cause.message : String(cause)}. ` +
+        "Fix or remove the file; the daemon will not start with defaults over it.",
+    );
+    this.name = "ConfigUnreadableError";
+    this.path = path;
+    this.cause = cause;
+  }
+}
+
+const isErrno = (error: unknown, code: string): boolean =>
+  typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === code;
+
+/**
+ * Cached read failure, if the last read failed. Only failures are cached: a
+ * successful read must still see the operator's runtime edits, so it clears
+ * this and re-reads next time. A successful save also clears it, since the
+ * written file parses by construction.
+ */
+let unreadable: ConfigUnreadableError | undefined;
+
+/** Snapshot the cached failure, if any, without touching disk. */
+export function cachedConfigError(): ConfigUnreadableError | undefined {
+  return unreadable;
+}
+
+function mergeConfig(content: string): RoutstrdConfig {
+  const parsed = JSON.parse(content) as Record<string, unknown>;
+  const merged = { ...DEFAULT_CONFIG, ...parsed, ...envConfigOverrides() };
+  // Validation lives inside the load path so one cached failure covers both
+  // an unparseable file and a schema the daemon refuses to run with. Only a
+  // configured section is kept: a startup rewrite must not write an enclava
+  // block nobody configured.
+  if (parsed.enclava !== undefined) merged.enclava = validateEnclavaConfig(parsed.enclava);
+  return merged;
+}
+
+const withDefaults = (): RoutstrdConfig => ({ ...DEFAULT_CONFIG, ...envConfigOverrides() });
 
 export const REQUESTS_DIR = `${CONFIG_DIR}/requests`;
 
@@ -105,30 +156,54 @@ export function envConfigOverrides(): Partial<RoutstrdConfig> {
   return overrides;
 }
 
+/**
+ * Read and validate the daemon config. While a failure is cached, that same
+ * error is served without touching disk (per-request callers must not re-read
+ * a file known to be bad); a successful read or save clears the cache.
+ * ENOENT (first run, or the file removed between the existence check and the
+ * read) yields defaults. Any other read or parse failure, or a config the
+ * validator refuses, throws `ConfigUnreadableError` — never a silent fallback
+ * to defaults.
+ */
 export async function loadDaemonConfig(): Promise<RoutstrdConfig> {
+  if (unreadable) throw unreadable;
   try {
     if (existsSync(CONFIG_FILE)) {
       repairConfigPermissions();
       const content = await Bun.file(CONFIG_FILE).text();
-      return { ...DEFAULT_CONFIG, ...JSON.parse(content), ...envConfigOverrides() };
+      const merged = mergeConfig(content);
+      unreadable = undefined;
+      return merged;
     }
   } catch (error) {
-    logger.error("Failed to load config:", error);
+    if (isErrno(error, "ENOENT")) return withDefaults();
+    unreadable = wrapUnreadable(error);
+    throw unreadable;
   }
-  return { ...DEFAULT_CONFIG, ...envConfigOverrides() };
+  return withDefaults();
 }
 
 export function loadDaemonConfigSync(): RoutstrdConfig {
+  if (unreadable) throw unreadable;
   try {
     if (existsSync(CONFIG_FILE)) {
       repairConfigPermissions();
       const content = readFileSync(CONFIG_FILE, "utf-8");
-      return { ...DEFAULT_CONFIG, ...JSON.parse(content), ...envConfigOverrides() };
+      const merged = mergeConfig(content);
+      unreadable = undefined;
+      return merged;
     }
   } catch (error) {
-    logger.error("Failed to load config:", error);
+    if (isErrno(error, "ENOENT")) return withDefaults();
+    unreadable = wrapUnreadable(error);
+    throw unreadable;
   }
-  return { ...DEFAULT_CONFIG, ...envConfigOverrides() };
+  return withDefaults();
+}
+
+function wrapUnreadable(error: unknown): ConfigUnreadableError {
+  if (error instanceof ConfigUnreadableError) return error;
+  return new ConfigUnreadableError(CONFIG_FILE, error);
 }
 
 /**
@@ -153,6 +228,8 @@ export function saveDaemonConfig(config: RoutstrdConfig): void {
     }
     throw error;
   }
+  // The file we just wrote parses by construction.
+  unreadable = undefined;
   // renameSync preserves the temp file's mode, but chmod anyway so an
   // existing over-permissive file is corrected even on exotic filesystems.
   chmodIgnoreErrors(CONFIG_FILE, 0o600);

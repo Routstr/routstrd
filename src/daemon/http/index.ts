@@ -20,7 +20,7 @@ import { logger } from "../../utils/logger";
 import { VERSION } from "../../version";
 import type { ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
-import { loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
+import { ConfigUnreadableError, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
 import {
   WalletHttpError,
   type WalletClient,
@@ -278,6 +278,14 @@ function respondWithError(
 
   if (isRequestBodyTooLarge(error)) {
     sendRequestBodyTooLarge(res, error);
+    return;
+  }
+
+  // Admin and /version handlers re-read config.json per request. An unreadable
+  // file is a server-side fault, not a caller error: say so, with the path,
+  // rather than a bare 500 that reads like a handler bug.
+  if (error instanceof ConfigUnreadableError) {
+    sendJson(res, 500, { error: error.message, error_type: "config_unreadable", path: error.path });
     return;
   }
 
@@ -782,8 +790,16 @@ export function createDaemonRequestHandler(deps: {
     // cache on its own schedule, so CLI/TUI clients just read it.
     if (req.method === "GET" && url.pathname === "/version") {
       const state = (deps.loadUpdateState ?? readUpdateState)();
-      const enabled = (deps.updateChecksEnabled ??
-        (() => loadDaemonConfigSync().updateCheck !== false))();
+      let enabled: boolean;
+      try {
+        enabled = (deps.updateChecksEnabled ??
+          (() => loadDaemonConfigSync().updateCheck !== false))();
+      } catch (error) {
+        // Not inside respond(); without this an unreadable config.json would
+        // escape the handler instead of answering.
+        respondWithError(res, error);
+        return;
+      }
       sendJson(res, 200, {
         output: {
           version: VERSION,
