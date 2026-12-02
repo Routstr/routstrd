@@ -6,10 +6,11 @@ import { join } from "node:path";
 import {
   beginRequestLifecycle,
   InsufficientBalanceError,
+  RoutstrClient,
   type RequestLifecycleDriver,
 } from "@routstr/sdk/bun";
 import { createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
-import { createMemoryUsageTrackingDriver } from "@routstr/sdk/storage";
+import { createMemoryDriver, createMemoryUsageTrackingDriver, createSdkStore } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";
 
 const resources: Array<{ server: Server; dir: string }> = [];
@@ -20,26 +21,53 @@ afterEach(async () => {
   }
 });
 
+/** A real in-memory SDK store, as the daemon's client hydrates from it. */
+async function makeStore() {
+  const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+  // As runDaemon does: hydrate before anyone writes, or the load overwrites it.
+  await hydrate;
+  store.getState().setClientIds([{ clientId: "alice", name: "Alice", apiKey: "sk-test-client", createdAt: 0 }]);
+  return store;
+}
+
 async function fixture(overrides: Record<string, unknown> = {}) {
   const dir = await mkdtemp(join(tmpdir(), "routstrd-lifecycle-http-"));
   const driver = await createBunSqliteRequestLifecycleDriver({ dbPath: join(dir, "test.db") });
   await driver.migrate();
-  const server = createServer(createDaemonRequestHandler({
+  const deps: Record<string, unknown> = {
     requestLifecycleDriver: driver,
     lifecycleOwnerInstanceId: "test-daemon",
-    store: { getState: () => ({ clientIds: [{ clientId: "alice", name: "Alice", apiKey: "sk-test-client" }] }) },
+    store: await makeStore(),
     usageTrackingDriver: createMemoryUsageTrackingDriver(),
     getRoutstr21Models: async () => [],
     walletAdapter: { getBalances: async () => ({}), getActiveMintUrl: () => undefined },
     ensureProvidersBootstrapped: async () => { throw new Error("Provider discovery unavailable"); },
     maxTokens: 1024,
     ...overrides,
-  } as any));
+  };
+  // As in runDaemon: one client owns the usage driver, store and provider
+  // manager (F2); the handler routes through it and no longer forwards those
+  // per call. Tests that stub routeRequests still get the client's driver.
+  deps.refundClient ??= new RoutstrClient(
+    deps.walletAdapter as never,
+    (deps.storageAdapter ?? { getApiKey: () => undefined, flush: async () => {} }) as never,
+    (deps.discoveryAdapter ?? {}) as never,
+    "min",
+    "apikeys",
+    {
+      usageTrackingDriver: deps.usageTrackingDriver as never,
+      providerManager: deps.providerManager as never,
+      sdkStore: deps.store as never,
+    },
+  );
+  (deps.onClient as ((c: unknown) => void) | undefined)?.(deps.refundClient);
+  const server = createServer(createDaemonRequestHandler(deps as any));
+
   resources.push({ server, dir });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as { port: number };
   const base = `http://127.0.0.1:${address.port}`;
-  return { driver, server, base, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
+  return { driver, server, base, refundClient: deps.refundClient, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
 }
 
 async function seed(driver: RequestLifecycleDriver, clientId: string, modelId: string, status: number) {
@@ -433,9 +461,11 @@ describe("real SDK routed responses", () => {
 
 it.each(["/v1/chat/completions", "/v1/responses", "/v1/messages"])("reads session identity without altering router inputs on %s", async (path) => {
   const usage = createMemoryUsageTrackingDriver();
+  const client: { current?: unknown } = {};
   const { call } = await fixture({
     usageTrackingDriver: usage,
     ensureProvidersBootstrapped: async () => {},
+    onClient: (c: unknown) => { client.current = c; },
     routeRequests: async (options: any) => {
       for (const name of ["x-session-id", "session-id", "session_id", "x-client-request-id", "x-session-affinity", "x-opencode-session"]) {
         expect(options.headers[name]).toBe(name === "x-session-id" ? "local-session" : "alias");
@@ -444,11 +474,17 @@ it.each(["/v1/chat/completions", "/v1/responses", "/v1/messages"])("reads sessio
       expect(options.requestBody.prompt_cache_key).toBe("body-cache");
       expect(options.requestBody.session_id).toBe("body-session");
       expect(options.requestBody.metadata).toEqual({ sessionId: "metadata-session", purpose: "test" });
-      await options.usageTrackingDriver.append({ id: path, timestamp: Date.now(), modelId: "test", baseUrl: "https://node", promptTokens: 1, completionTokens: 1, totalTokens: 2, cost: 0, satsCost: 1 });
+      // The daemon's contract: the session label travels on the call, for the
+      // SDK client to stamp onto its own usage rows (the wrapper is gone).
+      expect(options.sessionId).toBe("local-session");
+      expect(options.client).toBe(client.current);
+      // And the per-call copies that used to shadow the client's are gone.
+      expect(options.usageTrackingDriver).toBeUndefined();
+      expect(options.providerManager).toBeUndefined();
+      expect(options.sdkStore).toBeUndefined();
       return new Response(JSON.stringify({ id: "response" }), { headers: { "content-type": "application/json" } });
     },
   });
   const response = await call(path, { method: "POST", headers: { "x-session-id": "local-session", "session-id": "alias", session_id: "alias", "x-client-request-id": "alias", "x-session-affinity": "alias", "x-opencode-session": "alias", "x-unrelated": "preserved" }, body: JSON.stringify({ model: "test", messages: [], session_id: "body-session", prompt_cache_key: "body-cache", metadata: { sessionId: "metadata-session", purpose: "test" } }) });
   expect(response.status).toBe(200);
-  expect((await usage.list())[0]?.sessionId).toBe("local-session");
 });

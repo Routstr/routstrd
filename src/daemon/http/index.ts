@@ -1,4 +1,4 @@
-import { readSessionIdentity, withSessionIdentity } from "./session-identity";
+import { readSessionIdentity } from "./session-identity";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { randomBytes } from "crypto";
@@ -119,6 +119,8 @@ type DaemonDeps = {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: () => Promise<void>;
 };
 
 /**
@@ -683,6 +685,8 @@ export function createDaemonRequestHandler(deps: {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: () => Promise<void>;
   /** Reads the cached update state for GET /version; defaults to the on-disk cache. */
   loadUpdateState?: () => UpdateState | null;
   updateChecksEnabled?: () => boolean;
@@ -2095,6 +2099,10 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
+        // A newly enabled pinned origin must have its signed identity loaded
+        // before it can be selected; prime without touching a socket.
+        if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
+
         // Recompute the review verdict so a label-based enable takes effect
         // now rather than on the next scheduled review pass.
         const reviewed =
@@ -2862,19 +2870,17 @@ export function createDaemonRequestHandler(deps: {
         forcedProvider,
         autoModelPath: settings.autoModelPath,
         headers: incomingHeaders,
+        client: deps.refundClient,
         walletAdapter: deps.walletAdapter,
         storageAdapter: deps.storageAdapter,
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        mode: deps.mode === "apikeys" ? "apikeys" : undefined,
-        usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
-        sdkStore: deps.store,
-        providerManager: deps.providerManager,
+        // Per-request identity travels on the call; the usage driver,
+        // provider manager and log sink are the client's (F2), so they are
+        // deliberately not repeated here.
+        sessionId,
         logger: reqLogger,
-        ...(deps.requestResponseLogSink
-          ? { requestResponseLogSink: deps.requestResponseLogSink }
-          : {}),
         ...(deps.routstrPubkey ? { routstrPubkey: deps.routstrPubkey } : {}),
         ...(deps.routstrModelsPubkey
           ? { routstrModelsPubkey: deps.routstrModelsPubkey }

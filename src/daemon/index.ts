@@ -14,7 +14,7 @@ import {
 // against a different copy than the transport it is handed. ModelManager
 // here is BunModelManager, which gives persistent Nostr event storage
 // (eventStoreDbPath) its SQLite-backed factory.
-import { ModelManager, createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
+import { ModelManager, createBunSqliteRequestLifecycleDriver, createEnclavaTransport, loadEnclavaTrust } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
 import type { SdkLogger } from "@routstr/sdk/bun";
 import {
@@ -116,6 +116,20 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       })
     : undefined;
 
+  // Load host trust before anything is written: a wrong path or hash must
+  // fail startup with config.json exactly as the operator left it, the same
+  // guarantee the loader gives for an unparseable file. This needs only the
+  // already-validated section, no adapters, and runs under `off` too so a
+  // later `providers tee required` needs no restart.
+  const enclavaTrust = config.enclava?.verifier && config.enclava.pins?.length
+    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
+    : undefined;
+  startupProgress(
+    enclavaTrust
+      ? `Enclava trust loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s).`
+      : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
+  );
+
   await ensureDirs();
 
   const updatedConfig = { ...config, port, host, provider };
@@ -149,6 +163,26 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const mintDiscovery = new MintDiscovery(discoveryAdapter, {
     logger: daemonSdkLogger,
   });
+  const enclavaTransport = enclavaTrust
+    ? createEnclavaTransport({ pins: enclavaTrust, modelManager, discoveryAdapter })
+    : undefined;
+  // Priming appraises nothing over a socket: it loads the signed identity
+  // each pinned origin must present later. Only meaningful with pins. The
+  // client is constructed after the wallet; every refresh pass runs after
+  // startup, so it is bound by then.
+  let refundClient: RoutstrClient;
+  const primeEnclavaProviders = enclavaTransport
+    ? async (): Promise<void> => {
+        if (!refundClient) return;
+        const results = await refundClient.primeEnclavaProviders();
+        for (const [origin, result] of results) {
+          if (result.status === "rejected") {
+            daemonSdkLogger.warn(`Enclava identity for ${origin} not available: ${String(result.reason)}`);
+          }
+        }
+      }
+    : undefined;
+
   const {
     ensureProvidersBootstrapped,
     getRoutstr21Models,
@@ -156,7 +190,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     getModelProviders,
     getModelPaths,
     refreshProvidersAndModels,
-  } = createModelService(modelManager, providerManager, store, mintDiscovery);
+  } = createModelService(modelManager, providerManager, store, mintDiscovery, {
+    ...(primeEnclavaProviders ? { onProvidersRefreshed: primeEnclavaProviders } : {}),
+  });
 
   // The daemon may be launched directly (or by an older/global CLI), so do
   // not rely on the parent command having stopped the external wallet first.
@@ -229,13 +265,26 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     nwcConnectionString: config.nwc?.connectionString,
   });
 
-  const refundClient = new RoutstrClient(
+  // One client for routing, wallet and refunds (F2). Everything the daemon
+  // owns is passed here, not on the routeRequests call: when a client is
+  // supplied the SDK ignores those per-call options, so a second copy of them
+  // would be a silent source of truth nobody reads.
+  refundClient = new RoutstrClient(
     walletAdapter,
     storageAdapter,
     discoveryAdapter,
     "min",
     "apikeys",
-    { logger: daemonSdkLogger },
+    {
+      logger: daemonSdkLogger,
+      usageTrackingDriver,
+      sdkStore: store,
+      providerManager,
+      ...(requestResponseLogSink ? { requestResponseLogSink } : {}),
+      ...(enclavaTransport
+        ? { enclava: { mode: config.enclava!.mode, transport: enclavaTransport } }
+        : {}),
+    },
   );
 
   // Wallet startup has acquired the process PID lock. Only its owner may
@@ -272,6 +321,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       providerManager,
       refundClient,
       requestResponseLogSink,
+      ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
     }),
   );
 
