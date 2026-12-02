@@ -50,7 +50,8 @@ describe("validateEnclavaConfig", () => {
     expect(() => validateEnclavaConfig({ mode: "required", verifier: VERIFIER, pins: [] })).toThrow(/enclava\.pins/);
   });
 
-  test.each(["auto", "exclude"] as const)("§7.2: %s is valid with or without trust", (mode) => {
+  // These two must load with a warning at startup (§7.4 step 1), not fail.
+  test.each([["auto", "auto"], ["exclude", "exclude"]] as const)("§7.2: %s is valid with or without trust", (mode) => {
     expect(validateEnclavaConfig({ mode })).toEqual({ mode });
     expect(validateEnclavaConfig({ mode, ...TRUST })).toEqual({ mode, ...TRUST });
   });
