@@ -5,6 +5,11 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   beginRequestLifecycle,
+  EnclavaNotEligibleError,
+  EnclavaProviderPrewriteError,
+  ProviderPrewriteError,
+  ProviderTopUpUnresolvedError,
+  type RouteRequestOptions,
   InsufficientBalanceError,
   RoutstrClient,
   type RequestLifecycleDriver,
@@ -168,6 +173,45 @@ describe("inference ingress lifecycle", () => {
     });
   });
 
+  const plain = "https://plain.example/";
+  it.each([false, true])("maps typed ineligibility with attemptStarted=%s", async (attemptStarted) => {
+    const { call } = await fixture({
+      ensureProvidersBootstrapped: async () => {},
+      routeRequests: async ({ lifecycle }: RouteRequestOptions) => {
+        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://pinned.example/" });
+        throw new EnclavaNotEligibleError("required", "not-pinned", plain);
+      },
+    });
+    const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
+    expect(response.status).toBe(attemptStarted ? 500 : 409);
+    const body = await response.json();
+    if (attemptStarted) {
+      expect(body).toMatchObject({ error_type: "internal_not_eligible" });
+      expect(body).not.toHaveProperty("baseUrl");
+    } else {
+      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: plain });
+    }
+  });
+
+  it.each([
+    [new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "internal details"), 502, "tee_appraisal_failed"],
+    [new ProviderPrewriteError("not an appraisal error"), 502, "upstream_unavailable"],
+    [new ProviderTopUpUnresolvedError(plain), 409, "provider_topup_unresolved"],
+  ] as const)("maps %s without conflating transport, appraisal and funding failures", async (error, status, errorType) => {
+    const { call } = await fixture({
+      ensureProvidersBootstrapped: async () => {},
+      routeRequests: async () => { throw error; },
+    });
+    const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
+    expect(response.status).toBe(status);
+    const body = await response.json();
+    expect(body).toMatchObject({ error_type: errorType });
+    if (errorType === "tee_appraisal_failed") {
+      expect(body).toMatchObject({ code: "ENCLAVA_CHANNEL_UNVERIFIED", error: expect.stringContaining("this request sent nothing") });
+      expect(JSON.stringify(body)).not.toMatch(/payment|internal details/i);
+    }
+  });
+
   it("keeps a typed insufficient-balance failure actionable (402 + message)", async () => {
     const { call } = await fixture({
       ensureProvidersBootstrapped: async () => {},
@@ -188,6 +232,8 @@ describe("inference ingress lifecycle", () => {
     expect(body.error_type).toBe("insufficient_balance");
     expect(body.required).toBe(12);
     expect(body.available).toBe(3);
+    expect(body.maxMintBalance).toBe(3);
+    expect(body.maxMintUrl).toBe("https://mint.example");
   });
 
   it("marks client disconnect during local preparation as aborted", async () => {

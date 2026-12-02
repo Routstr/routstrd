@@ -19,7 +19,10 @@ import {
   routeRequests,
   beginRequestLifecycle,
   shouldTrackRequestLifecycle,
-  InsufficientBalanceError,
+  isEnclavaNotEligibleError,
+  isEnclavaPrewriteError,
+  isInsufficientBalanceError,
+  isProviderTopUpUnresolvedError,
   ProviderManager,
 } from "@routstr/sdk/bun";
 import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
@@ -2909,6 +2912,14 @@ export function createDaemonRequestHandler(deps: {
     res.setHeader("x-routstr-sdk-request-id", lifecycle.requestId);
     const reqLogger = makeSdkLogger(`req:${lifecycle.requestId}`);
     let handedToSdk = false;
+    let attemptStarted = false;
+    const sdkLifecycle = {
+      ...lifecycle,
+      beginAttempt: (input: Parameters<typeof lifecycle.beginAttempt>[0]) => {
+        attemptStarted = true;
+        return lifecycle.beginAttempt(input);
+      },
+    };
     const finishLocal = async (httpStatus: number, errorMessage: string) => {
       const aborted = abortController.signal.aborted;
       await lifecycle.finish({ outcome: aborted ? "aborted" : "failed", httpStatus: aborted ? undefined : httpStatus, errorMessage: aborted ? "Request aborted." : errorMessage });
@@ -3005,7 +3016,7 @@ export function createDaemonRequestHandler(deps: {
 
       handedToSdk = true;
       const response = await (deps.routeRequests ?? routeRequests)({
-        lifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
+        lifecycle: sdkLifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
         modelId,
         requestBody,
         path: forwardedPath,
@@ -3098,27 +3109,60 @@ export function createDaemonRequestHandler(deps: {
       const nodeRequestId = (error as { nodeRequestId?: unknown })?.nodeRequestId;
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
       reqLogger.error(`Error: ${message}`);
-      if (!handedToSdk) await finishLocal(error instanceof InsufficientBalanceError ? 402 : 500, "Local inference preparation failed.");
+      const notEligible = isEnclavaNotEligibleError(error);
+      const appraisalFailed = isEnclavaPrewriteError(error);
+      const topUpUnresolved = isProviderTopUpUnresolvedError(error);
+      const insufficientBalance = isInsufficientBalanceError(error);
+      if (!handedToSdk) {
+        await finishLocal(notEligible || topUpUnresolved ? 409 : appraisalFailed ? 502 : insufficientBalance ? 402 : 500,
+          "Local inference preparation failed.");
+      }
       if (res.headersSent || res.destroyed) { res.destroy(); return; }
 
-      if (error instanceof InsufficientBalanceError) {
-        const balanceError = error as {
-          required?: number;
-          available?: number;
-          maxMintBalance?: number;
-          maxMintUrl?: string;
-        };
-        res.writeHead(402, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
+      if (notEligible) {
+        // Handing a request to the SDK is not an attempt: provider selection
+        // and the per-attempt guard can reject it before opening a socket.
+        if (attemptStarted) {
+          sendJson(res, 500, {
+            error: "Provider selection disagreed with the Enclava routing policy.",
+            error_type: "internal_not_eligible",
+            request_id: lifecycle.requestId,
+          });
+        } else {
+          sendJson(res, 409, {
             error: message,
-            error_type: "insufficient_balance",
-            required: balanceError.required,
-            available: balanceError.available,
-            maxMintBalance: balanceError.maxMintBalance,
-            maxMintUrl: balanceError.maxMintUrl,
-          }),
-        );
+            error_type: "tee_not_eligible",
+            mode: error.mode,
+            reason: error.reason,
+            baseUrl: error.baseUrl,
+          });
+        }
+        return;
+      }
+
+      if (appraisalFailed) {
+        sendJson(res, 502, {
+          error: "TEE appraisal failed; this request sent nothing on the failed provider operation.",
+          error_type: "tee_appraisal_failed",
+          code: error.code,
+        });
+        return;
+      }
+
+      if (topUpUnresolved) {
+        sendJson(res, 409, { error: message, error_type: "provider_topup_unresolved" });
+        return;
+      }
+
+      if (insufficientBalance) {
+        sendJson(res, 402, {
+          error: message,
+          error_type: "insufficient_balance",
+          required: error.required,
+          available: error.available,
+          maxMintBalance: error.maxMintBalance,
+          maxMintUrl: error.maxMintUrl,
+        });
         return;
       }
 
