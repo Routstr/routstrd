@@ -1,5 +1,5 @@
-import { describe, expect, test, vi } from "bun:test";
-import { switchTeeMode, teeSurface, type EnclavaPinIdentity, type TeeSwitchDeps } from "./enclava";
+import { describe, expect, test } from "bun:test";
+import { switchTeeMode, teeSurface, type TeeSwitchDeps } from "./enclava";
 
 /**
  * The mode switch is the one place a settings change could leave the daemon
@@ -8,16 +8,19 @@ import { switchTeeMode, teeSurface, type EnclavaPinIdentity, type TeeSwitchDeps 
  * client agree, and the manual-enable list is what it was.
  */
 
+type EnclavaPinIdentity = { origin: string; coordinate: string };
+type SwitchDeps = TeeSwitchDeps<EnclavaPinIdentity>;
+
 const PIN_A: EnclavaPinIdentity = { origin: "https://a.example", coordinate: `38421:${"aa".repeat(32)}:1` };
 const PIN_B: EnclavaPinIdentity = { origin: "https://b.example", coordinate: `38421:${"bb".repeat(32)}:2` };
 
-function harness(overrides: Partial<TeeSwitchDeps> = {}) {
+function harness(overrides: Partial<SwitchDeps> = {}) {
   const state = {
     enabled: ["https://manually-enabled.example"] as string[],
-    mode: "off" as TeeSwitchDeps["mode"],
+    mode: "off" as SwitchDeps["mode"],
     persisted: [] as string[],
   };
-  const deps: TeeSwitchDeps = {
+  const deps: SwitchDeps = {
     mode: "off",
     force: false,
     pins: [PIN_A],
@@ -29,8 +32,7 @@ function harness(overrides: Partial<TeeSwitchDeps> = {}) {
     setManuallyEnabled: (origins) => {
       state.enabled = origins;
     },
-    readIdentity: () => ({}),
-    verify: async () => new Map(),
+    verify: ({ origin }) => ({ ok: true, origin, imageDigest: "unused" }),
     currentMode: () => state.mode,
     setMode: (mode) => {
       state.mode = mode;
@@ -46,7 +48,7 @@ function harness(overrides: Partial<TeeSwitchDeps> = {}) {
 
 describe("switchTeeMode", () => {
   test("required without trust or pins is refused with 409 and no state change", async () => {
-    for (const overrides of [{ hasTransport: false }, { pins: [] }] as Partial<TeeSwitchDeps>[]) {
+    for (const overrides of [{ hasTransport: false }, { pins: [] }] as Partial<SwitchDeps>[]) {
       const { deps, state } = harness({ mode: "required", ...overrides });
       const outcome = await switchTeeMode(deps);
       expect(outcome.status).toBe(409);
@@ -94,22 +96,21 @@ describe("switchTeeMode", () => {
   });
 
   test("identity findings are reported per origin and the enable is rolled back; force proceeds", async () => {
-    const readIdentity = (pin: EnclavaPinIdentity) => {
-      if (pin.origin === PIN_A.origin) throw new Error("Signed Enclava provider announcement not found; prime Enclava discovery");
-      return {};
-    };
-    const { deps, state } = harness({ mode: "required", pins: [PIN_A, PIN_B], readIdentity, persist: (m) => state.persisted.push(m) });
+    const verify: SwitchDeps["verify"] = ({ origin }) => origin === PIN_A.origin
+      ? { ok: false, origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: "prime Enclava discovery" }
+      : { ok: true, origin, imageDigest: "unused" };
+    const { deps, state } = harness({ mode: "required", pins: [PIN_A, PIN_B], verify, persist: (m) => state.persisted.push(m) });
     const refused = await switchTeeMode(deps);
     expect(refused.status).toBe(409);
     expect(refused.payload.error_type).toBe("tee_identity_unverified");
     expect(refused.payload.identities).toEqual([
-      { origin: PIN_A.origin, code: "IDENTITY_UNAVAILABLE", reason: expect.stringContaining("prime Enclava discovery") },
+      { origin: PIN_A.origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: expect.stringContaining("prime Enclava discovery") },
     ]);
     // Atomic: the enable that step 2 performed is undone.
     expect(state.enabled).toEqual(["https://manually-enabled.example"]);
     expect(state.mode).toBe("off");
 
-    const forced = harness({ mode: "required", pins: [PIN_A], readIdentity, force: true, persist: (m) => state.persisted.push(m) });
+    const forced = harness({ mode: "required", pins: [PIN_A], verify, force: true, persist: (m) => state.persisted.push(m) });
     expect((await switchTeeMode(forced.deps)).status).toBe(200);
     expect(forced.state.mode).toBe("required");
   });
@@ -118,17 +119,15 @@ describe("switchTeeMode", () => {
     const { deps } = harness({
       mode: "required",
       pins: [PIN_A, PIN_B],
-      verify: async () =>
-        new Map<string, PromiseSettledResult<void>>([
-          [PIN_A.origin, { status: "rejected", reason: Object.assign(new Error("digest"), { code: "ENCLAVA_IDENTITY_MISMATCH" }) }],
-          [PIN_B.origin, { status: "rejected", reason: Object.assign(new Error("policy"), { code: "ENCLAVA_POLICY_MISMATCH" }) }],
-        ]),
+      verify: ({ origin }) => origin === PIN_A.origin
+        ? { ok: false, origin, code: "ENCLAVA_IDENTITY_MISMATCH", reason: "digest" }
+        : { ok: false, origin, code: "ENCLAVA_POLICY_MISMATCH", reason: "policy" },
     });
     const outcome = await switchTeeMode(deps);
     expect(outcome.status).toBe(409);
     expect(outcome.payload.identities).toEqual([
-      { origin: PIN_A.origin, code: "IDENTITY_MISMATCH", reason: "digest" },
-      { origin: PIN_B.origin, code: "POLICY_MISMATCH", reason: "policy" },
+      { origin: PIN_A.origin, code: "ENCLAVA_IDENTITY_MISMATCH", reason: "digest" },
+      { origin: PIN_B.origin, code: "ENCLAVA_POLICY_MISMATCH", reason: "policy" },
     ]);
   });
 
@@ -140,14 +139,16 @@ describe("switchTeeMode", () => {
     expect(state.mode).toBe("off");
     expect(state.enabled).toEqual(["https://manually-enabled.example"]);
   });
-
-  test("the switch never appraises: no fetch and no adapter call beyond the enable list", async () => {
-    const fetch = vi.fn();
-    const { deps } = harness({ mode: "required", persist: () => {} });
-    const outcome = await switchTeeMode({ ...deps, verify: async () => new Map() });
-    expect(outcome.status).toBe(200);
-    expect(fetch).not.toHaveBeenCalled();
+  test("a verifier failure also rolls back manual enables and does not persist", () => {
+    const { deps, state } = harness({
+      mode: "required", verify: () => { throw new Error("unexpected verifier failure"); },
+    });
+    expect(switchTeeMode(deps).status).toBe(500);
+    expect(state.enabled).toEqual(["https://manually-enabled.example"]);
+    expect(state.mode).toBe("off");
+    expect(state.persisted).toEqual([]);
   });
+
 });
 
 describe("teeSurface", () => {

@@ -1,5 +1,6 @@
-import { describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, mock, spyOn } from "bun:test";
 import { EventEmitter } from "node:events";
+import type { EnclavaProviderPin } from "@routstr/sdk/bun";
 import { createDaemonRequestHandler } from "./index";
 
 /**
@@ -43,6 +44,13 @@ function makeRes() {
   return res;
 }
 
+const PIN_A: EnclavaProviderPin = {
+  origin: "https://a.example", coordinate: `38421:${"aa".repeat(32)}:1`,
+  releasePubkey: "aa".repeat(32), imageRepository: "ghcr.io/routstr/core",
+  policy: JSON.stringify({ target: { image_digests: [`sha256:${"aa".repeat(32)}`] } }),
+  appraiser: async () => { throw new Error("an admin switch must not appraise"); },
+};
+
 /** A client stub that records the mode it is told to hold. */
 function clientStub(initial: "off" | "auto" | "required" | "exclude" = "off") {
   let mode = initial;
@@ -51,29 +59,29 @@ function clientStub(initial: "off" | "auto" | "required" | "exclude" = "off") {
     setEnclavaMode: (next: typeof mode) => {
       mode = next;
     },
-    primeEnclavaProviders: async () => new Map<string, PromiseSettledResult<void>>(),
+    primeEnclavaProviders: mock(async () => { throw new Error("the switch must not prime"); }),
   };
 }
 
 interface Harness {
   enabled: string[];
   /** Every adapter method that could touch the network throws. */
-  discoveryAdapter: Record<string, unknown>;
+  network: ReturnType<typeof mock>;
   handle: (method: string, path: string, body?: unknown) => Promise<any>;
 }
 
 function harness(options: {
   client: ReturnType<typeof clientStub>;
-  pins?: { origin: string; coordinate: string }[];
+  pins?: EnclavaProviderPin[];
   manuallyDisabled?: string[];
-  readIdentity?: (pin: { origin: string; coordinate: string }) => unknown;
+  readIdentity?: (coordinate: string, origin: string) => unknown;
   persist?: () => void;
 }): Harness {
   const enabled: string[] = [];
-  const network = () => {
+  const network = mock(() => {
     throw new Error("network touched during the switch");
-  };
-  const discoveryAdapter: Record<string, unknown> = {
+  });
+  const discoveryAdapter = {
     getManuallyEnabledProviders: () => enabled,
     setManuallyEnabledProviders: (origins: string[]) => {
       enabled.length = 0;
@@ -87,23 +95,25 @@ function harness(options: {
     // Anything that would reach a relay or a mint:
     bootstrapProviders: network,
     fetchModels: network,
-    getBalances: network,
+    queryRelays: network,
   };
   const handler = createDaemonRequestHandler({
-    store: { getState: () => ({ setManuallyEnabledProviders: () => {}, baseUrlsList: [] }) },
+    store: { getState: () => ({ setManuallyEnabledProviders: () => {}, baseUrlsList: discoveryAdapter.getBaseUrlsList() }) },
     discoveryAdapter,
     walletAdapter: { getBalances: network },
     modelManager: {
       getBaseUrls: () => ["https://a.example/", "https://b.example/"],
-      readEnclavaIdentity: options.readIdentity ?? (() => ({})),
+      readEnclavaIdentity: options.readIdentity ?? (() => { throw new Error("no stored evidence"); }),
+      primeEnclavaIdentity: network,
+      getNostrEvents: network,
     },
     refundClient: options.client,
     enclavaPins: options.pins ?? [],
     enclavaOrigins: () => ["https://a.example", "https://b.example"],
-    primeEnclavaProviders: async () => {},
+    primeEnclavaProviders: network,
     persistTeeMode: options.persist ?? (() => {}),
     getRoutstr21Models: async () => [],
-    ensureProvidersBootstrapped: async () => {},
+    ensureProvidersBootstrapped: network,
     providerManager: {},
     usageTrackingDriver: { list: async () => [], aggregate: async () => [] },
     server: { close: () => {} },
@@ -111,7 +121,7 @@ function harness(options: {
   } as any);
   return {
     enabled,
-    discoveryAdapter,
+    network,
     handle: async (method, path, body) => {
       const res = makeRes();
       await handler(makeReq(method, path, body), res);
@@ -131,11 +141,22 @@ describe("POST /providers/tee", () => {
 
   it("opens no socket: adapter methods that would touch the network are never called", async () => {
     const client = clientStub();
-    const { handle, discoveryAdapter } = harness({ client, pins: [{ origin: "https://a.example", coordinate: `38421:${"aa".repeat(32)}:1` }] });
-    const spies = ["bootstrapProviders", "fetchModels", "getBalances"].map((name) => vi.spyOn(discoveryAdapter as any, name));
-    const res = await handle("POST", "/providers/tee", { mode: "required" });
-    expect(res.status).toBe(200);
-    for (const spy of spies) expect(spy).not.toHaveBeenCalled();
+    const { handle, network } = harness({ client, pins: [PIN_A] });
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(network, { preconnect: network }));
+    try {
+      const refused = await handle("POST", "/providers/tee", { mode: "required" });
+      expect(refused.status).toBe(409);
+      expect(refused.json()).toMatchObject({ error_type: "tee_identity_unverified", identities: [
+        { origin: PIN_A.origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: expect.any(String) },
+      ] });
+      const forced = await handle("POST", "/providers/tee", { mode: "required", force: true });
+      expect(forced.status).toBe(200);
+      expect(network).not.toHaveBeenCalled();
+      expect(client.primeEnclavaProviders).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      fetch.mockRestore();
+    }
   });
 
   it("serializes two concurrent switches so the stored mode equals the client mode", async () => {
@@ -163,7 +184,7 @@ describe("POST /providers/tee", () => {
 describe("the tee surface is additive", () => {
   it("/status keeps every existing key and adds tee", async () => {
     const client = clientStub("required");
-    const { handle } = harness({ client, pins: [{ origin: "https://a.example", coordinate: `38421:${"aa".repeat(32)}:1` }] });
+    const { handle } = harness({ client, pins: [PIN_A] });
     const res = await handle("GET", "/status");
     expect(res.status).toBe(200);
     const output = res.json().output;
@@ -175,16 +196,20 @@ describe("the tee surface is additive", () => {
   });
 
   it("/providers keeps its shape and adds a top-level tee block", async () => {
-    const client = clientStub("off");
-    const { handle } = harness({ client });
-    const res = await handle("GET", "/providers");
+    const client = clientStub("required");
+    const { handle } = harness({ client, pins: [PIN_A] });
+    const res = await handle("GET", "/providers?all=1");
     expect(res.status).toBe(200);
     const output = res.json().output;
     expect(Array.isArray(output.providers)).toBe(true);
     for (const key of ["disabledCount", "totalCount", "reachableCount", "unreachableCount", "hiddenCount", "includeUnreachable"]) {
       expect(output).toHaveProperty(key);
     }
-    expect(output.tee.mode).toBe("off");
-    expect(output.tee.eligible).toEqual(["https://a.example", "https://b.example"]);
+    expect(output.tee.mode).toBe("required");
+    expect(output.tee.eligible).toEqual([PIN_A.origin]);
+    expect(output.providers).toMatchObject([
+      { baseUrl: `${PIN_A.origin}/`, tee: true, teeEligible: true },
+      { baseUrl: "https://b.example/", tee: false, teeEligible: false },
+    ]);
   });
 });

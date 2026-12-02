@@ -327,7 +327,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
       ...(enclavaTrust
         ? {
-            enclavaPins: enclavaTrust.map((pin) => ({ origin: pin.origin, coordinate: pin.coordinate })),
+            enclavaPins: enclavaTrust,
             enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
           }
         : {}),

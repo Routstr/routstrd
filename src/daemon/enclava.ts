@@ -1,3 +1,5 @@
+import type { EnclavaPinIdentityCheck } from "@routstr/sdk/bun";
+
 /**
  * Daemon-side Enclava helpers that are not request handling.
  *
@@ -47,94 +49,38 @@ export async function primeEnclavaOrLog(
 }
 
 /** Per-origin reasons the switch reports; the three causes stay distinct. */
-export type EnclavaIdentityCode = "IDENTITY_UNAVAILABLE" | "IDENTITY_MISMATCH" | "POLICY_MISMATCH";
+type EnclavaIdentityFinding = Omit<Extract<EnclavaPinIdentityCheck, { ok: false }>, "ok">;
 
-export interface EnclavaIdentityFinding {
-  origin: string;
-  code: EnclavaIdentityCode;
-  reason: string;
+/** Run the store-only check for every pin, even if an earlier check failed. */
+export function checkEnclavaIdentities<Pin>(
+  pins: readonly Pin[],
+  verify: (pin: Pin) => EnclavaPinIdentityCheck,
+): EnclavaIdentityFinding[] {
+  return pins.flatMap((pin) => {
+    const identity = verify(pin);
+    return identity.ok ? [] : [{ origin: identity.origin, code: identity.code, reason: identity.reason }];
+  });
 }
 
-/** The pin fields the switch needs: identity coordinate and canonical origin. */
-export type EnclavaPinIdentity = { origin: string; coordinate: string };
-
-const PREWRITE_CODE: Record<string, EnclavaIdentityCode> = {
-  ENCLAVA_IDENTITY_UNAVAILABLE: "IDENTITY_UNAVAILABLE",
-  ENCLAVA_IDENTITY_MISMATCH: "IDENTITY_MISMATCH",
-  ENCLAVA_POLICY_MISMATCH: "POLICY_MISMATCH",
-  // A channel check cannot pass without a socket, so it can only mean the
-  // local evidence is not usable here.
-  ENCLAVA_CHANNEL_UNVERIFIED: "IDENTITY_UNAVAILABLE",
-};
-
-export function classifyEnclavaIdentityError(error: unknown): EnclavaIdentityFinding["code"] {
-  const code = (error as { code?: unknown } | null)?.code;
-  return (typeof code === "string" && PREWRITE_CODE[code]) || "IDENTITY_UNAVAILABLE";
-}
-
-/**
- * The switch's local identity check (design §7.4 step 3). Synchronous and
- * socket-free: every fact comes from discovery state already in memory.
- *
- * `readIdentity` is the model manager's local read (announcement + release
- * presence, listing signature, review label). Only when every pin reads
- * locally do we ask the transport to re-verify the release and compare its
- * digest with the pinned policy — that path is store-only at this point,
- * because the evidence it looks up is exactly what just read successfully.
- * Anything else would let a settings change depend on network liveness.
- */
-export async function checkEnclavaIdentities(deps: {
-  pins: readonly EnclavaPinIdentity[];
-  readIdentity: (pin: EnclavaPinIdentity) => unknown;
-  verify: () => Promise<Map<string, PromiseSettledResult<void>>>;
-}): Promise<EnclavaIdentityFinding[]> {
-  const findings: EnclavaIdentityFinding[] = [];
-  for (const pin of deps.pins) {
-    try {
-      deps.readIdentity(pin);
-    } catch (error) {
-      findings.push({
-        origin: pin.origin,
-        code: "IDENTITY_UNAVAILABLE",
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    }
-  }
-  if (findings.length > 0) return findings;
-  const results = await deps.verify();
-  for (const [origin, result] of results) {
-    if (result.status === "rejected") {
-      findings.push({
-        origin,
-        code: classifyEnclavaIdentityError(result.reason),
-        reason: result.reason instanceof Error ? result.reason.message : String(result.reason),
-      });
-    }
-  }
-  return findings;
+export function isTeeEligible(mode: TeeMode, pinned: boolean): boolean {
+  return mode === "required" ? pinned : mode === "exclude" ? !pinned : true;
 }
 
 /** `tee: { mode, pinned, eligible }` for /status and /providers. */
 export interface TeeSurface {
-  mode: string;
+  mode: TeeMode;
   pinned: string[];
   eligible: string[];
 }
 
 export function teeSurface(
-  mode: string,
+  mode: TeeMode,
   pinnedOrigins: readonly string[],
   allOrigins: readonly string[],
 ): TeeSurface {
   const pinned = [...pinnedOrigins];
-  const isPinned = (origin: string) => pinned.includes(origin);
-  const eligibleFor = (origin: string): boolean => {
-    if (mode === "required") return isPinned(origin);
-    if (mode === "exclude") return !isPinned(origin);
-    return true;
-  };
-  const pool = allOrigins.length > 0 ? allOrigins.filter(eligibleFor) : pinned.filter(eligibleFor);
-  return { mode, pinned, eligible: [...new Set(pool)] };
+  const eligible = allOrigins.filter((origin) => isTeeEligible(mode, pinned.includes(origin)));
+  return { mode, pinned, eligible: [...new Set(eligible)] };
 }
 
 export type TeeMode = "off" | "auto" | "required" | "exclude";
@@ -146,20 +92,18 @@ export interface TeeSwitchOutcome {
   warning?: string;
 }
 
-export interface TeeSwitchDeps {
+export interface TeeSwitchDeps<Pin extends { origin: string }> {
   mode: TeeMode;
   force: boolean;
-  pins: readonly EnclavaPinIdentity[];
+  pins: readonly Pin[];
   hasTransport: boolean;
   /** Origins the operator explicitly disabled; never overridden. */
   manuallyDisabled: readonly string[];
   manuallyEnabled: readonly string[];
   /** Replace the manual-enable list (adapter and store mirror). */
   setManuallyEnabled: (origins: string[]) => void;
-  /** Local, socket-free identity read for one pin. */
-  readIdentity: (pin: EnclavaPinIdentity) => unknown;
-  /** Store-only re-verification of every pin's release + digest. */
-  verify: () => Promise<Map<string, PromiseSettledResult<void>>>;
+  /** Store-only verification of one pin’s signed release and digest. */
+  verify: (pin: Pin) => EnclavaPinIdentityCheck;
   currentMode: () => TeeMode;
   setMode: (mode: TeeMode) => void;
   /** Persist the mode; throws if the write fails. */
@@ -180,7 +124,7 @@ const SAME_ORIGIN = (a: string, b: string): boolean => {
  * the client always agree. Pure of I/O beyond the injected effects, so the
  * guarantees below are testable without starting a daemon.
  */
-export async function switchTeeMode(deps: TeeSwitchDeps): Promise<TeeSwitchOutcome> {
+export function switchTeeMode<Pin extends { origin: string }>(deps: TeeSwitchDeps<Pin>): TeeSwitchOutcome {
   const { mode, pins } = deps;
 
   // 1. §7.4 step 1: only `required` refuses without loaded trust and a pin.
@@ -196,60 +140,65 @@ export async function switchTeeMode(deps: TeeSwitchDeps): Promise<TeeSwitchOutco
   }
 
   const priorEnabled = [...deps.manuallyEnabled];
-  const rollbackEnable = () => deps.setManuallyEnabled(priorEnabled);
+  let enableChanged = false;
+  const rollbackEnable = () => {
+    if (enableChanged) deps.setManuallyEnabled(priorEnabled);
+  };
 
   let warning: string | undefined;
   if (mode === "auto" && pins.length === 0) warning = "no pins configured; attestation is inactive";
   if (mode === "exclude" && pins.length === 0) warning = "no pins configured; nothing to exclude";
 
-  // 2. required: enable pinned origins that are not explicitly disabled.
-  if (mode === "required") {
-    const toEnable = pins
-      .map((pin) => pin.origin)
-      .filter((origin) => !deps.manuallyDisabled.some((url) => SAME_ORIGIN(url, origin)));
-    if (toEnable.length === 0) {
-      return {
-        status: 409,
-        payload: {
-          error: "no pinned origin would remain eligible (all are manually disabled)",
-          error_type: "tee_no_eligible_origin",
-          mode,
-        },
-      };
-    }
-    const next = [...priorEnabled];
-    for (const origin of toEnable) {
-      if (!next.some((url) => SAME_ORIGIN(url, origin))) next.push(origin);
-    }
-    deps.setManuallyEnabled(next);
-
-    // 3. Local identity check: no socket, no verifier, no appraisal.
-    const findings = await checkEnclavaIdentities({
-      pins,
-      readIdentity: deps.readIdentity,
-      verify: deps.verify,
-    });
-    if (findings.length > 0 && !deps.force) {
-      rollbackEnable();
-      return {
-        status: 409,
-        payload: {
-          error: "pinned origin identity could not be verified locally; pass force to switch anyway",
-          error_type: "tee_identity_unverified",
-          mode,
-          identities: findings,
-        },
-      };
-    }
-  }
-
-  // 4. set then persist; revert the client mode if the write fails.
   const previousMode = deps.currentMode();
-  deps.setMode(mode);
+  let modeChanged = false;
   try {
+    // 2. required: enable pinned origins that are not explicitly disabled.
+    if (mode === "required") {
+      const toEnable = pins
+        .map((pin) => pin.origin)
+        .filter((origin) => !deps.manuallyDisabled.some((url) => SAME_ORIGIN(url, origin)));
+      if (toEnable.length === 0) {
+        return {
+          status: 409,
+          payload: {
+            error: "no pinned origin would remain eligible (all are manually disabled)",
+            error_type: "tee_no_eligible_origin",
+            mode,
+          },
+        };
+      }
+      const next = [...priorEnabled];
+      for (const origin of toEnable) {
+        if (!next.some((url) => SAME_ORIGIN(url, origin))) next.push(origin);
+      }
+      if (next.length !== priorEnabled.length) {
+        enableChanged = true;
+        deps.setManuallyEnabled(next);
+      }
+
+      // 3. Local identity check: no socket, no verifier, no appraisal.
+      const findings = checkEnclavaIdentities(pins, deps.verify);
+      if (findings.length > 0 && !deps.force) {
+        rollbackEnable();
+        return {
+          status: 409,
+          payload: {
+            error: "pinned origin identity could not be verified locally; pass force to switch anyway",
+            error_type: "tee_identity_unverified",
+            mode,
+            identities: findings,
+          },
+        };
+      }
+      if (findings.length > 0) warning = "some pins failed the local identity check; requests to them may be refused";
+    }
+
+    // 4. set then persist; revert the client mode if either fails.
+    modeChanged = true;
+    deps.setMode(mode);
     deps.persist(mode);
   } catch (error) {
-    deps.setMode(previousMode);
+    if (modeChanged) deps.setMode(previousMode);
     rollbackEnable();
     return {
       status: 500,
@@ -268,6 +217,7 @@ export async function switchTeeMode(deps: TeeSwitchDeps): Promise<TeeSwitchOutco
         mode,
         pinned: pins.map((pin) => pin.origin),
         force: deps.force,
+        ...(warning ? { warning } : {}),
         applies_to: "future requests; in-flight work keeps the mode it started with",
       },
     },
