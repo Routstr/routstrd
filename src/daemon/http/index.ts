@@ -2104,7 +2104,7 @@ export function createDaemonRequestHandler(deps: {
       }
       // Serialize validation, the local check and persistence with other switches.
       const task = teeTransition.then(() => {
-        const mode = TEE_MODES.find((mode) => mode === body.mode);
+        const mode = TEE_MODES.find((mode) => mode === body?.mode);
         if (!mode) return {
           status: 400,
           payload: {

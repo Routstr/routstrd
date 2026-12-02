@@ -1,7 +1,11 @@
 import { describe, expect, it, mock, spyOn } from "bun:test";
 import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { EnclavaProviderPin } from "@routstr/sdk/bun";
 import { createDaemonRequestHandler } from "./index";
+import type { TeeMode } from "../enclava";
 
 /**
  * D4 over HTTP: the switch opens no socket, two switches serialize so the
@@ -52,7 +56,7 @@ const PIN_A: EnclavaProviderPin = {
 };
 
 /** A client stub that records the mode it is told to hold. */
-function clientStub(initial: "off" | "auto" | "required" | "exclude" = "off") {
+function clientStub(initial: TeeMode = "off") {
   let mode = initial;
   return {
     getEnclavaMode: () => mode,
@@ -75,7 +79,7 @@ function harness(options: {
   pins?: EnclavaProviderPin[];
   manuallyDisabled?: string[];
   readIdentity?: (coordinate: string, origin: string) => unknown;
-  persist?: () => void;
+  persist?: (mode: TeeMode) => void;
 }): Harness {
   const enabled: string[] = [];
   const network = mock(() => {
@@ -131,10 +135,10 @@ function harness(options: {
 }
 
 describe("POST /providers/tee", () => {
-  it("rejects an unknown mode with 400 and changes nothing", async () => {
+  it.each([{ mode: "on" }, null])("rejects an invalid mode payload with 400 and changes nothing", async (body) => {
     const client = clientStub();
     const { handle } = harness({ client });
-    const res = await handle("POST", "/providers/tee", { mode: "on" });
+    const res = await handle("POST", "/providers/tee", body);
     expect(res.status).toBe(400);
     expect(client.getEnclavaMode()).toBe("off");
   });
@@ -161,14 +165,48 @@ describe("POST /providers/tee", () => {
 
   it("serializes two concurrent switches so the stored mode equals the client mode", async () => {
     const client = clientStub();
-    const { handle } = harness({ client });
+    const persisted: TeeMode[] = [];
+    const { handle } = harness({ client, persist: (mode) => {
+      expect(client.getEnclavaMode()).toBe(mode);
+      persisted.push(mode);
+    } });
     const [first, second] = await Promise.all([
       handle("POST", "/providers/tee", { mode: "auto" }),
-      handle("POST", "/providers/tee", { mode: "off" }),
+      handle("POST", "/providers/tee", { mode: "exclude" }),
     ]);
     expect([first.status, second.status]).toEqual([200, 200]);
-    // Whichever ran last won, and both agree with the client.
+    expect(persisted).toEqual(["auto", "exclude"]);
+    expect(client.getEnclavaMode()).toBe(persisted.at(-1)!);
+  });
+
+  it("reports identity mismatch for each pin, rolls back enables, and allows force", async () => {
+    const client = clientStub();
+    const pins = [PIN_A, { ...PIN_A, origin: "https://b.example" }];
+    // A referenced release outside the pin (the real SDK verifier rejects it).
+    const readIdentity = mock(() => ({ release: { pubkey: "bb".repeat(32) }, releaseId: "0".repeat(64) }));
+    const { handle, enabled } = harness({ client, pins, readIdentity });
+    const refused = await handle("POST", "/providers/tee", { mode: "required" });
+    expect(refused.status).toBe(409);
+    expect(refused.json()).toMatchObject({ error_type: "tee_identity_unverified", identities: pins.map(({ origin }) => ({
+      origin, code: "ENCLAVA_IDENTITY_MISMATCH", reason: expect.stringContaining(origin),
+    })) });
+    expect(enabled).toEqual([]);
     expect(client.getEnclavaMode()).toBe("off");
+    const forced = await handle("POST", "/providers/tee", { mode: "required", force: true });
+    expect(forced.status).toBe(200);
+    expect(forced.json().output.warning).toContain("requests to them may be refused");
+    expect(enabled).toEqual(pins.map(({ origin }) => origin));
+    expect(client.getEnclavaMode()).toBe("required");
+  });
+
+  it("cannot force required when every pin was manually disabled", async () => {
+    const client = clientStub();
+    const { handle, enabled } = harness({ client, pins: [PIN_A], manuallyDisabled: [`${PIN_A.origin}/`] });
+    const response = await handle("POST", "/providers/tee", { mode: "required", force: true });
+    expect(response.status).toBe(409);
+    expect(response.json().error_type).toBe("tee_no_eligible_origin");
+    expect(client.getEnclavaMode()).toBe("off");
+    expect(enabled).toEqual([]);
   });
 
   it("a refused required switch leaves the client on its previous mode", async () => {
@@ -226,3 +264,52 @@ describe("the tee surface is additive", () => {
     ]);
   });
 });
+
+
+it("persists a trustless mode through an actual daemon restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "routstrd-tee-restart-"));
+  const file = join(dir, "config.json");
+  const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const { port } = reservation;
+  reservation.stop(true);
+  const url = `http://127.0.0.1:${port}/providers/tee`;
+  const launch = () => Bun.spawn([
+    process.execPath, join(import.meta.dir, "../../../tests/fixtures/tee-restart-daemon.ts"),
+  ], { env: { ...process.env, ROUTSTRD_DIR: dir, COCOD_DIR: join(dir, "legacy") }, stderr: "pipe", stdout: "ignore" });
+  const running = async (proc: ReturnType<typeof launch>) => {
+    for (let i = 0; i < 100; i++) {
+      if (proc.exitCode !== null) throw new Error(await new Response(proc.stderr).text());
+      const res = await fetch(url, { signal: AbortSignal.timeout(250) }).catch(() => undefined);
+      if (res?.ok) return (await res.json() as { output: { mode: string } }).output.mode;
+      await Bun.sleep(20);
+    }
+    throw new Error("daemon did not start");
+  };
+  const stop = async (proc: ReturnType<typeof launch>) => { proc.kill(); await proc.exited; };
+  let proc: ReturnType<typeof launch> | undefined;
+  try {
+    await writeFile(file, JSON.stringify({ port, host: "127.0.0.1", updateCheck: false, autoRefresh: { enabled: false } }));
+    proc = launch();
+    expect(await running(proc)).toBe("off");
+    const switched = await fetch(url, {
+      method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"exclude"}',
+    });
+    expect(switched.status).toBe(200);
+    expect(await switched.json()).toMatchObject({ output: { mode: "exclude", warning: "no pins configured; nothing to exclude" } });
+    expect(JSON.parse(await readFile(file, "utf8")).enclava.mode).toBe("exclude");
+    await stop(proc);
+    proc = launch();
+    expect(await running(proc)).toBe("exclude");
+    const auto = await fetch(url, {
+      method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"auto"}',
+    });
+    expect(auto.status).toBe(200);
+    expect(await auto.json()).toMatchObject({ output: { mode: "auto", warning: "no pins configured; attestation is inactive" } });
+    await stop(proc);
+    proc = launch();
+    expect(await running(proc)).toBe("auto");
+  } finally {
+    if (proc && proc.exitCode === null) await stop(proc);
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 15_000);

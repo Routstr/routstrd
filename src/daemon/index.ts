@@ -283,9 +283,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       sdkStore: store,
       providerManager,
       ...(requestResponseLogSink ? { requestResponseLogSink } : {}),
-      ...(enclavaTransport
-        ? { enclava: { mode: config.enclava!.mode, transport: enclavaTransport } }
-        : {}),
+      enclava: { mode: config.enclava?.mode ?? "off", transport: enclavaTransport },
     },
   );
   if (!refundClient) throw new Error("unreachable: client just constructed");
