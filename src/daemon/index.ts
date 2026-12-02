@@ -325,6 +325,12 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       refundClient,
       requestResponseLogSink,
       ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
+      ...(enclavaTrust
+        ? {
+            enclavaPins: enclavaTrust.map((pin) => ({ origin: pin.origin, coordinate: pin.coordinate })),
+            enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
+          }
+        : {}),
     }),
   );
 

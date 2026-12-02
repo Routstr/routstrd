@@ -1,4 +1,12 @@
 import { readSessionIdentity } from "./session-identity";
+import {
+  switchTeeMode,
+  teeSurface,
+  type EnclavaPinIdentity,
+  type TeeMode,
+  type TeeSurface,
+  type TeeSwitchOutcome,
+} from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { randomBytes } from "crypto";
@@ -77,8 +85,17 @@ type WalletStatusOutput = {
   walletState: WalletRuntimeState;
   balances?: Record<string, number>;
   mode: ClientMode;
+  /** Enclava routing policy. Additive: existing keys are unchanged. */
+  tee: TeeSurface;
   error?: string;
 };
+
+/**
+ * One transition at a time. Chained on a module-level promise so two CLI
+ * invocations (or a switch racing a request) serialize, and the chain always
+ * stays resolved so one refusal cannot wedge later switches.
+ */
+let teeTransition: Promise<unknown> = Promise.resolve();
 
 type DaemonDeps = {
   provider: string | null;
@@ -121,6 +138,12 @@ type DaemonDeps = {
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
   primeEnclavaProviders?: () => Promise<void>;
+  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  enclavaPins?: readonly EnclavaPinIdentity[];
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
 };
 
 /**
@@ -493,10 +516,52 @@ function providerIndexRange(rows: ProviderRow[]): string {
   return rows.length === 0 ? "none — no providers discovered" : `1-${rows.length}`;
 }
 
+/** The `tee` block /status and /providers share. */
+function currentTeeSurface(deps: DaemonDeps): TeeSurface {
+  const mode = deps.refundClient?.getEnclavaMode?.() ?? "off";
+  const pinned = (deps.enclavaPins ?? []).map((pin) => pin.origin);
+  const origins = deps.enclavaOrigins?.() ?? [];
+  return teeSurface(mode, pinned, origins.map((origin) => safeOrigin(origin)).filter((o): o is string => !!o));
+}
+
+function safeOrigin(baseUrl: string): string | undefined {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Adapter wiring for one mode transition; the transition itself is pure. */
+function makeTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean): () => Promise<TeeSwitchOutcome> {
+  return () =>
+    switchTeeMode({
+      mode,
+      force,
+      pins: deps.enclavaPins ?? [],
+      hasTransport: !!deps.primeEnclavaProviders,
+      manuallyDisabled: (deps.discoveryAdapter.getManuallyDisabledProviders?.() ?? []) as string[],
+      manuallyEnabled: (deps.discoveryAdapter.getManuallyEnabledProviders?.() ?? []) as string[],
+      setManuallyEnabled: (origins) => {
+        deps.discoveryAdapter.setManuallyEnabledProviders?.(origins);
+        deps.store.getState().setManuallyEnabledProviders(origins);
+      },
+      readIdentity: (pin) => deps.modelManager.readEnclavaIdentity(pin.coordinate, pin.origin),
+      verify: () => deps.refundClient.primeEnclavaProviders(),
+      currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
+      setMode: (next) => deps.refundClient.setEnclavaMode(next),
+      persist: deps.persistTeeMode ?? ((next) => {
+        const config = loadDaemonConfigSync();
+        saveDaemonConfig({ ...config, enclava: { ...(config.enclava ?? {}), mode: next } as never });
+      }),
+    });
+}
+
 async function buildStatusOutput(
   deps: DaemonDeps,
 ): Promise<WalletStatusOutput> {
   const mode = getCurrentMode(deps);
+  const tee = currentTeeSurface(deps);
 
   try {
     const walletState = await deps.walletClient.getStatus();
@@ -506,6 +571,7 @@ async function buildStatusOutput(
         wallet: "recovering",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -515,6 +581,7 @@ async function buildStatusOutput(
         wallet: "error",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -526,6 +593,7 @@ async function buildStatusOutput(
       walletState,
       balances,
       mode,
+      tee,
     };
   } catch (error) {
     return {
@@ -533,6 +601,7 @@ async function buildStatusOutput(
       wallet: "error",
       walletState: "ERROR",
       mode,
+      tee,
       error: toErrorMessage(error),
     };
   }
@@ -687,6 +756,12 @@ export function createDaemonRequestHandler(deps: {
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
   primeEnclavaProviders?: () => Promise<void>;
+  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  enclavaPins?: readonly EnclavaPinIdentity[];
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
   /** Reads the cached update state for GET /version; defaults to the on-disk cache. */
   loadUpdateState?: () => UpdateState | null;
   updateChecksEnabled?: () => boolean;
@@ -1989,6 +2064,39 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
+    // Enclava routing policy. Changes which providers may be selected and
+    // nothing else: no socket, no appraisal, no spending effect. Every later
+    // request appraises its own socket; a PASS is socket-bound and cannot
+    // authorize later traffic.
+    if (req.method === "POST" && url.pathname === "/providers/tee") {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req, maxRequestBytes);
+      } catch (error) {
+        respondWithError(res, error, 400);
+        return;
+      }
+      const mode = body.mode;
+      if (typeof mode !== "string" || !["off", "auto", "required", "exclude"].includes(mode)) {
+        sendJson(res, 400, {
+          error: "mode must be one of off, auto, required, exclude",
+          error_type: "invalid_request_error",
+        });
+        return;
+      }
+      const force = body.force === true;
+      // Serialize the whole transition: two CLI calls, or a call racing a
+      // request, must not interleave, and the stored mode and the client must
+      // never disagree afterwards.
+      const run = makeTeeSwitch(deps, mode as TeeMode, force);
+      const task = teeTransition.then(run);
+      teeTransition = task.then(() => undefined, () => undefined);
+      const outcome = await task;
+      if (outcome.warning) logger.warn(outcome.warning);
+      sendJson(res, outcome.status, outcome.payload);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/providers/enable") {
       try {
         const bodyText = await readBody(req, maxRequestBytes);
@@ -2497,6 +2605,7 @@ export function createDaemonRequestHandler(deps: {
               // Nodes the filter dropped; zero when `all=true`.
               hiddenCount: rows.length - providers.length,
               includeUnreachable,
+              tee: currentTeeSurface(deps),
             },
           }),
         );
