@@ -1,0 +1,102 @@
+import { describe, expect, test } from "bun:test";
+import type { EnclavaMode, EnclavaTrustSpec } from "@routstr/sdk/bun";
+import { validateEnclavaTrustSpec } from "@routstr/sdk/bun";
+import { DEFAULT_CONFIG, ENCLAVA_MODES, validateEnclavaConfig } from "./config";
+
+/**
+ * D1 acceptance: trust shape is delegated to the SDK (no local origin /
+ * coordinate / hash rules), the mode is checked against the four-value union,
+ * the legacy `enabled` / `teeRequired` keys are rejected by name, and the
+ * design §7.2 load-time matrix holds exactly.
+ */
+
+const VERIFIER = { jsPath: "/v/verifier.js", jsSha256: "a".repeat(64), wasmPath: "/v/verifier.wasm", wasmSha256: "b".repeat(64) };
+const PIN = {
+  origin: "https://provider.example",
+  coordinate: `38421:${"ab".repeat(32)}:3`,
+  releasePubkey: "cd".repeat(32),
+  imageRepository: "ghcr.io/routstr/core",
+  policyPath: "/v/policies/provider.json",
+  policySha256: "ef".repeat(32),
+};
+const TRUST = { verifier: VERIFIER, pins: [PIN] };
+
+describe("validateEnclavaConfig", () => {
+  test("no enclava key is off with no trust, and the default config has no enclava entry", () => {
+    for (const raw of [undefined, null]) {
+      expect(validateEnclavaConfig(raw)).toEqual({ mode: "off" });
+    }
+    // Startup rewrites config.json from DEFAULT_CONFIG; a fabricated block
+    // would make "no trust" indistinguishable from "trust with empty paths".
+    expect("enclava" in DEFAULT_CONFIG).toBe(false);
+  });
+
+  test("§7.2: off with no trust is valid", () => {
+    expect(validateEnclavaConfig({ mode: "off" })).toEqual({ mode: "off" });
+  });
+
+  test("§7.2: off with trust keeps it so a later switch needs no restart", () => {
+    expect(validateEnclavaConfig({ mode: "off", ...TRUST })).toEqual({ mode: "off", ...TRUST });
+  });
+
+  test("§7.2: required with verifier and pins is valid", () => {
+    expect(validateEnclavaConfig({ mode: "required", ...TRUST })).toEqual({ mode: "required", ...TRUST });
+  });
+
+  test("§7.2: required without trust is invalid, naming what is missing", () => {
+    expect(() => validateEnclavaConfig({ mode: "required" })).toThrow(/required needs enclava\.verifier and at least one enclava\.pins/);
+    // A verifier with zero pins trips the both-or-neither rule first; either
+    // way the message names enclava.pins.
+    expect(() => validateEnclavaConfig({ mode: "required", verifier: VERIFIER, pins: [] })).toThrow(/enclava\.pins/);
+  });
+
+  test.each(["auto", "exclude"] as const)("§7.2: %s is valid with or without trust", (mode) => {
+    expect(validateEnclavaConfig({ mode })).toEqual({ mode });
+    expect(validateEnclavaConfig({ mode, ...TRUST })).toEqual({ mode, ...TRUST });
+  });
+
+  test("§7.2: one of verifier/pins without the other is invalid", () => {
+    expect(() => validateEnclavaConfig({ mode: "auto", pins: [PIN] })).toThrow(/enclava\.verifier/);
+    expect(() => validateEnclavaConfig({ mode: "exclude", verifier: VERIFIER })).toThrow(/enclava\.pins/);
+  });
+
+  test("§7.2: legacy enabled and teeRequired are rejected by name, even alongside a valid mode", () => {
+    expect(() => validateEnclavaConfig({ enabled: true })).toThrow(/enclava\.enabled.*enclava\.mode/);
+    expect(() => validateEnclavaConfig({ enabled: false })).toThrow(/enclava\.enabled/);
+    expect(() => validateEnclavaConfig({ teeRequired: true, mode: "required", ...TRUST })).toThrow(/enclava\.teeRequired/);
+    expect("enabled" in DEFAULT_CONFIG).toBe(false);
+  });
+
+  test("accepts each mode with well-formed trust and returns it unchanged", () => {
+    for (const mode of ENCLAVA_MODES) {
+      const raw = { mode, ...TRUST };
+      expect(validateEnclavaConfig(raw)).toEqual(raw);
+      // The same bytes are what the SDK accepts: the daemon added nothing.
+      expect(() => validateEnclavaTrustSpec(raw as unknown as EnclavaTrustSpec)).not.toThrow();
+    }
+  });
+
+  test("rejects a mode outside the union, naming the field", () => {
+    for (const mode of ["on", true, 1, "", "TEE", undefined]) {
+      expect(() => validateEnclavaConfig({ mode: mode as unknown as EnclavaMode, ...TRUST })).toThrow(/enclava\.mode/);
+    }
+  });
+
+  test("delegates verifier and pin shape to the SDK and surfaces its message", () => {
+    const bad = { ...TRUST, pins: [{ ...PIN, origin: "http://plain.example" }] };
+    let sdkMessage = "(sdk accepted)";
+    try {
+      validateEnclavaTrustSpec(bad as unknown as EnclavaTrustSpec);
+    } catch (error) {
+      sdkMessage = (error as Error).message;
+    }
+    expect(sdkMessage).not.toBe("(sdk accepted)");
+    expect(() => validateEnclavaConfig({ mode: "required", ...bad })).toThrow(sdkMessage);
+  });
+
+  test("a non-object section is refused", () => {
+    for (const raw of ["required", 1, [], true]) {
+      expect(() => validateEnclavaConfig(raw)).toThrow(/enclava must be an object/);
+    }
+  });
+});
