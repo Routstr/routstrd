@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -12,6 +12,7 @@ import {
 import { createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
 import { createMemoryDriver, createMemoryUsageTrackingDriver, createSdkStore } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";
+import type { EnclavaTransport } from "@routstr/sdk/bun";
 
 const resources: Array<{ server: Server; dir: string }> = [];
 afterEach(async () => {
@@ -58,6 +59,7 @@ async function fixture(overrides: Record<string, unknown> = {}) {
       usageTrackingDriver: deps.usageTrackingDriver as never,
       providerManager: deps.providerManager as never,
       sdkStore: deps.store as never,
+      ...(deps.enclava ? { enclava: deps.enclava as never } : {}),
     },
   );
   (deps.onClient as ((c: unknown) => void) | undefined)?.(deps.refundClient);
@@ -67,7 +69,7 @@ async function fixture(overrides: Record<string, unknown> = {}) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as { port: number };
   const base = `http://127.0.0.1:${address.port}`;
-  return { driver, server, base, refundClient: deps.refundClient, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
+  return { driver, server, base, refundClient: deps.refundClient, usage: deps.usageTrackingDriver, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
 }
 
 async function seed(driver: RequestLifecycleDriver, clientId: string, modelId: string, status: number) {
@@ -266,7 +268,10 @@ describe("lifecycle query endpoints", () => {
 });
 
 /** Uses the real SDK resolver/client/transport; adapters supply local state only. */
-async function routedFixture(mode: "success" | "passthrough" | "stream") {
+async function routedFixture(
+  mode: "success" | "passthrough" | "stream",
+  extra: { enclava?: { mode: "off"; transport: EnclavaTransport }; routeRequests?: NonNullable<Parameters<typeof createDaemonRequestHandler>[0]["routeRequests"]> } = {},
+) {
   const usage = createMemoryUsageTrackingDriver();
   const upstreamBodies: string[] = [];
   const upstream = createServer(async (req, res) => {
@@ -314,6 +319,8 @@ async function routedFixture(mode: "success" | "passthrough" | "stream") {
     modelManager: { getBaseUrls: () => [node], getAllCachedModels: () => ({ [node]: [model] }) },
     discoveryAdapter, storageAdapter, providerManager,
     walletAdapter: { getBalances: async () => ({ "https://mint.example": 100 }), getActiveMintUrl: () => "https://mint.example" },
+    ...(extra.routeRequests ? { routeRequests: extra.routeRequests } : {}),
+    ...(extra.enclava ? { enclava: extra.enclava } : {}),
   });
   return { ...daemon, usage, upstreamBodies, closeUpstream: async () => {
     upstream.closeAllConnections();
@@ -487,4 +494,93 @@ it.each(["/v1/chat/completions", "/v1/responses", "/v1/messages"])("reads sessio
   });
   const response = await call(path, { method: "POST", headers: { "x-session-id": "local-session", "session-id": "alias", session_id: "alias", "x-client-request-id": "alias", "x-session-affinity": "alias", "x-opencode-session": "alias", "x-unrelated": "preserved" }, body: JSON.stringify({ model: "test", messages: [], session_id: "body-session", prompt_cache_key: "body-cache", metadata: { sessionId: "metadata-session", purpose: "test" } }) });
   expect(response.status).toBe(200);
+});
+
+describe("one client carries identity and routing (D3)", () => {
+  const chatBody = JSON.stringify({ model: "model", messages: [{ role: "user", content: "hi" }] });
+  /** The SDK records usage after the response is handed out; poll like the cache-key test does. */
+  async function awaitRows(driver: ReturnType<typeof createMemoryUsageTrackingDriver>, count: number) {
+    let rows = await driver.list();
+    for (let i = 0; rows.length < count && i < 200; i++) {
+      await Bun.sleep(5);
+      rows = await driver.list();
+    }
+    return rows;
+  }
+
+  it("two concurrent sessions with different x-session-id produce two usage rows and two sessionId buckets under one client", async () => {
+    const { call, usage } = await routedFixture("success");
+    const [a, b] = await Promise.all([
+      call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client", "x-session-id": "session-a" }, body: chatBody }),
+      call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client", "x-session-id": "session-b" }, body: chatBody }),
+    ]);
+    expect(a.status).toBe(200);
+    expect(b.status).toBe(200);
+    const rows = await awaitRows(usage, 2);
+    expect(rows).toHaveLength(2);
+    expect(rows.map((row) => row.sessionId).sort()).toEqual(["session-a", "session-b"]);
+    const buckets = await usage.aggregate({ groupBy: "sessionId" });
+    expect(buckets.map((row) => [row.group, row.requests]).sort()).toEqual([["session-a", 1], ["session-b", 1]]);
+  });
+
+  it("each request's SDK log lines are bound to its own req:<requestId> prefix", async () => {
+    const { logger } = await import("../../utils/logger");
+    const lines: string[] = [];
+    const spy = vi.spyOn(logger, "log").mockImplementation((...args: unknown[]) => { lines.push(args.join(" ")); });
+    try {
+      const { call } = await routedFixture("success");
+      const [a, b] = await Promise.all([
+        call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody }),
+        call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody }),
+      ]);
+      const idA = a.headers.get("x-routstr-sdk-request-id")!;
+      const idB = b.headers.get("x-routstr-sdk-request-id")!;
+      expect(idA).not.toBe(idB);
+      const tagged = (id: string) => lines.filter((line) => line.includes(`[req:${id}]`));
+      // The handler logs the routing decision under the per-request logger.
+      expect(tagged(idA).some((line) => line.includes("Routing request"))).toBe(true);
+      expect(tagged(idB).some((line) => line.includes("Routing request"))).toBe(true);
+      // And no line carries the other request's tag.
+      expect(tagged(idA).every((line) => !line.includes(`[req:${idB}]`))).toBe(true);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("off with pins routes to a plain local server and never consults the transport", async () => {
+    const fetch = vi.fn(async () => { throw new Error("transport must not be used in off mode"); });
+    const transport = { fetch } as unknown as EnclavaTransport;
+    const { call } = await routedFixture("success", { enclava: { mode: "off", transport } });
+    const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody });
+    expect(response.status).toBe(200);
+    // Selection did not filter: the unpinned local node served the request.
+    expect(await response.json()).toMatchObject({ id: "gen-node-response" });
+    expect(fetch).toHaveBeenCalledTimes(0);
+  });
+
+  it("the handler forwards the daemon's client and none of the per-call copies (F2)", async () => {
+    let seen: Record<string, unknown> | undefined;
+    const { call, refundClient } = await routedFixture("success", {
+      routeRequests: (async (options: any) => {
+        seen = options;
+        return new Response(JSON.stringify({ id: "stub" }), { headers: { "content-type": "application/json" } });
+      }) as never,
+    });
+    expect((await call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody })).status).toBe(200);
+    // The very instance the daemon constructed, carrying its own usage driver,
+    // store and provider manager; the SDK ignores per-call copies once a
+    // client is supplied, so none may ride along.
+    expect(seen!.client).toBe(refundClient);
+    for (const shadow of ["usageTrackingDriver", "sdkStore", "providerManager", "requestResponseLogSink", "mode"]) {
+      expect(seen![shadow]).toBeUndefined();
+    }
+  });
+
+  it("with the real SDK, usage rows land in the client's driver (F2 end to end)", async () => {
+    const { call, usage } = await routedFixture("success");
+    expect((await call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody })).status).toBe(200);
+    const rows = await awaitRows(usage, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.modelId).toBe("model");
+  });
 });

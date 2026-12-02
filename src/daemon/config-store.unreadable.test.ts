@@ -170,6 +170,46 @@ describe("loadDaemonConfig (F1)", () => {
 });
 
 describe("startup with an unreadable config (subprocess)", () => {
+  test("a wrong trust hash exits 1 before the write-back and leaves config.json byte-identical", async () => {
+    const dir = tempDir();
+    const file = join(dir, "config.json");
+    // Every artifact exists; only the JS digest is wrong, so the failure is
+    // the hash check and not a missing file.
+    writeFileSync(join(dir, "verifier.js"), "not the verifier");
+    writeFileSync(join(dir, "verifier.wasm"), "not wasm either");
+    writeFileSync(join(dir, "policy.json"), "{}");
+    const { createHash } = await import("node:crypto");
+    const digest = (name: string) => createHash("sha256").update(readFileSync(join(dir, name))).digest("hex");
+    const config = JSON.stringify({
+      port: 8008,
+      enclava: {
+        mode: "off",
+        verifier: { jsPath: join(dir, "verifier.js"), jsSha256: "0".repeat(64), wasmPath: join(dir, "verifier.wasm"), wasmSha256: digest("verifier.wasm") },
+        pins: [{
+          origin: "https://provider.example",
+          coordinate: `38421:${"ab".repeat(32)}:3`,
+          releasePubkey: "cd".repeat(32),
+          imageRepository: "ghcr.io/routstr/core",
+          policyPath: join(dir, "policy.json"),
+          policySha256: digest("policy.json"),
+        }],
+      },
+    }, null, 2);
+    writeFileSync(file, config);
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts")], {
+      env: { ...process.env, ROUTSTRD_DIR: dir },
+      stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
+    expect(exitCode).toBe(1);
+    expect(stderr).toContain("Failed to start Routstr daemon");
+    expect(stderr).toContain("SHA-256 mismatch");
+    expect(stderr).toContain("verifier.js");
+    // The write-back of port/host/provider runs after trust loading; a hash
+    // failure must never reach it.
+    expect(readFileSync(file, "utf-8")).toBe(config);
+  }, 30_000);
+
   test("(d) the daemon refuses to start on a corrupt file, names the file, and leaves it byte-identical", async () => {
     const dir = tempDir();
     const file = join(dir, "config.json");
