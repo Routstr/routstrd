@@ -576,14 +576,18 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
           ),
         );
       })
-      .then(() => primeEnclavaOrLog("startup"))
       .catch((error) => {
         logger.error("Initial model refresh failed:", error);
         // Still start the jobs even if initial refresh fails
         startModelRefreshJob();
         startRefundJob();
         updateCheckJob.start();
-      });
+      })
+      // Priming needs only the completed bootstrap, not the refresh: run it
+      // on either outcome. A failed refresh is exactly when identity evidence
+      // is most likely stale, and `required` would otherwise refuse every
+      // request to a pinned origin until the next scheduled pass. Never throws.
+      .finally(() => primeEnclavaOrLog("startup"));
   });
 }
 
