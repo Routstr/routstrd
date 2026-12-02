@@ -1,5 +1,8 @@
 const HOME = process.env.HOME || process.env.USERPROFILE || "";
 
+import type { EnclavaMode, EnclavaTrustSpec } from "@routstr/sdk/bun";
+import { validateEnclavaTrustSpec } from "@routstr/sdk/bun";
+
 export const CONFIG_DIR = process.env.ROUTSTRD_DIR || `${HOME}/.routstrd`;
 export const SOCKET_PATH = process.env.ROUTSTRD_SOCKET || `${CONFIG_DIR}/routstrd.sock`;
 export const PID_FILE = process.env.ROUTSTRD_PID || `${CONFIG_DIR}/routstrd.pid`;
@@ -119,6 +122,81 @@ export interface RoutstrdConfig {
   maxRequestBytes?: number;
   /** Automatic update checks, startup prompts and notices. Defaults to true. */
   updateCheck?: boolean;
+  /**
+   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode` selects which origins may serve
+   * inference, wallet and refund traffic; `verifier` and `pins` are host-owned
+   * trust material validated by the SDK (`validateEnclavaTrustSpec`), never by
+   * provider metadata. Defaults to `off` with no pins.
+   */
+  enclava?: EnclavaDaemonConfig;
+}
+
+export const ENCLAVA_MODES = ["off", "auto", "required", "exclude"] as const satisfies readonly EnclavaMode[];
+
+/** Validated `enclava` config section; `verifier`/`pins` mirror the SDK trust spec. */
+export interface EnclavaDaemonConfig {
+  mode: EnclavaMode;
+  /** Absent when no trust is configured; `required` needs both. */
+  verifier?: EnclavaTrustSpec["verifier"];
+  pins?: EnclavaTrustSpec["pins"];
+}
+
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Validate the `enclava` section. Pure: no file I/O, no hashing; trust shape
+ * is delegated to the SDK. Throws a TypeError naming the offending field.
+ *
+ * Matrix (design §7.2): no key or `{ mode: "off" }` → `off`, no trust. `off`,
+ * `auto` and `exclude` may exist with or without trust. `required` without a
+ * verifier and at least one pin is invalid at load time: fail closed here
+ * rather than letting a daemon start in a mode it cannot honour. The legacy
+ * `enabled` / `teeRequired` keys are rejected rather than ignored, since
+ * nothing was released and a silently ignored setting reads as "on".
+ */
+export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
+  if (raw === undefined || raw === null) return { mode: "off" };
+  if (!isRecord(raw)) throw new TypeError("config.enclava must be an object");
+  for (const legacy of ["enabled", "teeRequired"]) {
+    if (legacy in raw) {
+      throw new TypeError(
+        `config.enclava.${legacy} is not supported; set enclava.mode to one of ` +
+          `${ENCLAVA_MODES.join(", ")} (off by default)`,
+      );
+    }
+  }
+  if (typeof raw.mode !== "string" || !ENCLAVA_MODES.includes(raw.mode as EnclavaMode)) {
+    throw new TypeError(`config.enclava.mode must be one of ${ENCLAVA_MODES.join(", ")}`);
+  }
+  const mode = raw.mode as EnclavaMode;
+  const { verifier, pins } = raw as unknown as EnclavaDaemonConfig;
+  if (verifier !== undefined && !isRecord(verifier)) {
+    throw new TypeError("config.enclava.verifier must be an object");
+  }
+  if (pins !== undefined && !Array.isArray(pins)) {
+    throw new TypeError("config.enclava.pins must be an array");
+  }
+  const hasPins = Array.isArray(pins) && pins.length > 0;
+  const hasVerifier = isRecord(verifier);
+  if (hasPins !== hasVerifier) {
+    throw new TypeError(
+      hasPins
+        ? "config.enclava.verifier requires jsPath, jsSha256, wasmPath and wasmSha256 when pins are configured"
+        : "config.enclava.pins must not be empty when a verifier is configured",
+    );
+  }
+  if (!hasPins) {
+    if (mode === "required") {
+      throw new TypeError(
+        "config.enclava: mode required needs enclava.verifier and at least one enclava.pins entry, or choose auto/exclude/off",
+      );
+    }
+    return { mode };
+  }
+  // The SDK is the authority on origin, coordinate and hash shape.
+  validateEnclavaTrustSpec({ verifier, pins } as EnclavaTrustSpec);
+  return { mode, verifier, pins };
 }
 
 /**
