@@ -181,6 +181,19 @@ describe("POST /providers/tee", () => {
   });
 });
 
+it("GET /providers/tee reports stored evidence and never primes", async () => {
+  const client = clientStub("required");
+  const { handle, network } = harness({ client, pins: [PIN_A] });
+  const res = await handle("GET", "/providers/tee");
+  expect(res.status).toBe(200);
+  expect(res.json().output).toMatchObject({
+    mode: "required", pinned: [PIN_A.origin], eligible: [PIN_A.origin],
+    identities: [{ ok: false, origin: PIN_A.origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE" }],
+  });
+  expect(network).not.toHaveBeenCalled();
+  expect(client.primeEnclavaProviders).not.toHaveBeenCalled();
+});
+
 describe("the tee surface is additive", () => {
   it("/status keeps every existing key and adds tee", async () => {
     const client = clientStub("required");

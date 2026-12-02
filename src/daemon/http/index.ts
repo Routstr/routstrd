@@ -2078,6 +2078,15 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/providers/tee") {
+      const tee = currentTeeSurface(deps);
+      const identities = (deps.enclavaPins ?? []).map((pin) =>
+        checkEnclavaPinIdentity(deps.modelManager, pin),
+      );
+      sendJson(res, 200, { output: { ...tee, identities } });
+      return;
+    }
+
     // Enclava routing policy. Changes which providers may be selected and
     // nothing else: no socket, no appraisal, no spending effect. Every later
     // request appraises its own socket; a PASS is socket-bound and cannot
@@ -2236,7 +2245,18 @@ export function createDaemonRequestHandler(deps: {
         const effectiveDisabled = new Set<string>(deps.discoveryAdapter.getDisabledProviders());
         const enabled = toEnable.filter((url) => !effectiveDisabled.has(url));
         const remainingDisabled = toEnable.filter((url) => effectiveDisabled.has(url));
-        const parts = [`${enabled.length} targeted provider(s) currently enabled.`];
+        const pinned = pinnedTeeOrigins(deps);
+        const mode = currentTeeMode(deps);
+        const enabledButIneligible = enabled.filter((url) =>
+          !isTeeEligible(mode, pinned.includes(safeOrigin(url) ?? "")),
+        );
+        const eligibleEnabled = enabled.length - enabledButIneligible.length;
+        const parts = enabledButIneligible.length > 0
+          ? [`${enabledButIneligible.length} targeted provider(s) enabled but not eligible in TEE mode ${mode}.`]
+          : [`${eligibleEnabled} targeted provider(s) currently enabled.`];
+        if (enabledButIneligible.length > 0 && eligibleEnabled > 0) {
+          parts.push(`${eligibleEnabled} targeted provider(s) enabled and TEE-eligible.`);
+        }
         if (hasLabels) {
           parts.push(`Review-label opt-in requested: ${labels.join(", ")}. Manual overrides and default labels are preserved.`);
         }
@@ -2250,6 +2270,7 @@ export function createDaemonRequestHandler(deps: {
             output: {
               message: parts.join(" "),
               enabled,
+              ...(enabledButIneligible.length > 0 ? { enabledButIneligible } : {}),
               remainingDisabled,
               skipped: skippedIndices,
               matchedUrls: labelMatch?.matchedUrls ?? [],

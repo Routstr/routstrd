@@ -1,3 +1,5 @@
+import type { TeeSurface } from "../daemon/enclava";
+
 /**
  * Reachability of the nodes discovered over Nostr, for the display layer.
  *
@@ -203,6 +205,8 @@ export interface ProviderListEntry {
   manuallyEnabled?: boolean;
   reachable?: boolean;
   lastModelFetchAt?: number | null;
+  tee?: boolean;
+  teeEligible?: boolean;
 }
 
 /** Payload of `GET /providers`, as far as rendering needs. */
@@ -214,6 +218,7 @@ export interface ProviderListOutput {
   unreachableCount?: number;
   hiddenCount?: number;
   includeUnreachable?: boolean;
+  tee?: TeeSurface;
 }
 
 /**
@@ -234,6 +239,8 @@ export function formatProviderList(
   const rows = output.providers.map((provider) => ({
     index: provider.index,
     baseUrl: provider.baseUrl,
+    tee: provider.tee,
+    teeEligible: provider.teeEligible,
     // Reachability outranks enable/disable: a node that cannot be reached
     // cannot be routed to, whatever the review policy says about it.
     status:
@@ -256,6 +263,7 @@ export function formatProviderList(
   const statusWidth = Math.max(...rows.map((row) => row.status.length), 0);
 
   const lines = [
+    ...(output.tee ? [`TEE: ${output.tee.mode} (${output.tee.pinned.length} pinned)`] : []),
     reachableCount === undefined
       ? `Providers (${totalCount} total, ${output.disabledCount} disabled):`
       : `Providers (${reachableCount} reachable of ${totalCount} discovered, ${output.disabledCount} disabled):`,
@@ -263,7 +271,8 @@ export function formatProviderList(
   ];
   for (const row of rows) {
     const index = String(row.index).padStart(indexWidth);
-    lines.push(`  [${index}] ${row.status.padEnd(statusWidth)}  ${row.baseUrl}`);
+    const tee = `${row.tee ? " [TEE pin]" : ""}${row.teeEligible === false ? " [TEE-ineligible]" : ""}`;
+    lines.push(`  [${index}] ${row.status.padEnd(statusWidth)}  ${row.baseUrl}${tee}`);
   }
 
   if (hiddenCount > 0) {
