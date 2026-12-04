@@ -47,7 +47,7 @@ describe("daemon config store permissions", () => {
     expect(code).toBe(0);
   });
 
-  test("corrupt JSON falls back to defaults", () => {
+  test("corrupt JSON throws ConfigUnreadableError and is left byte-identical", () => {
     const { code, out } = runScenario("corrupt-json");
     expect(out).toContain("SCENARIO-OK");
     expect(code).toBe(0);

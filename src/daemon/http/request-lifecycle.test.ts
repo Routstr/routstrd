@@ -1,16 +1,27 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createServer, request as httpRequest, type Server } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   beginRequestLifecycle,
+  EnclavaNotEligibleError,
+  EnclavaProviderPrewriteError,
+  ProviderPrewriteError,
+  ProviderTopUpUnresolvedError,
+  type RouteRequestOptions,
   InsufficientBalanceError,
+  RoutstrClient,
   type RequestLifecycleDriver,
-} from "@routstr/sdk";
+} from "@routstr/sdk/bun";
 import { createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
-import { createMemoryUsageTrackingDriver } from "@routstr/sdk/storage";
+import { createMemoryDriver, createMemoryUsageTrackingDriver, createSdkStore } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";
+import type { EnclavaMode, EnclavaTransport } from "@routstr/sdk/bun";
+
+// Routing policy belongs to the client, not caller-provided RouteRequestParams.
+const hasRequestMode: "mode" extends keyof Parameters<RoutstrClient["routeRequest"]>[0] ? true : false = false;
+expect(hasRequestMode).toBe(false);
 
 const resources: Array<{ server: Server; dir: string }> = [];
 afterEach(async () => {
@@ -20,26 +31,54 @@ afterEach(async () => {
   }
 });
 
+/** A real in-memory SDK store, as the daemon's client hydrates from it. */
+async function makeStore() {
+  const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+  // As runDaemon does: hydrate before anyone writes, or the load overwrites it.
+  await hydrate;
+  store.getState().setClientIds([{ clientId: "alice", name: "Alice", apiKey: "sk-test-client", createdAt: 0 }]);
+  return store;
+}
+
 async function fixture(overrides: Record<string, unknown> = {}) {
   const dir = await mkdtemp(join(tmpdir(), "routstrd-lifecycle-http-"));
   const driver = await createBunSqliteRequestLifecycleDriver({ dbPath: join(dir, "test.db") });
   await driver.migrate();
-  const server = createServer(createDaemonRequestHandler({
+  const deps: Record<string, unknown> = {
     requestLifecycleDriver: driver,
     lifecycleOwnerInstanceId: "test-daemon",
-    store: { getState: () => ({ clientIds: [{ clientId: "alice", name: "Alice", apiKey: "sk-test-client" }] }) },
+    store: await makeStore(),
     usageTrackingDriver: createMemoryUsageTrackingDriver(),
     getRoutstr21Models: async () => [],
     walletAdapter: { getBalances: async () => ({}), getActiveMintUrl: () => undefined },
     ensureProvidersBootstrapped: async () => { throw new Error("Provider discovery unavailable"); },
     maxTokens: 1024,
     ...overrides,
-  } as any));
+  };
+  // As in runDaemon: one client owns the usage driver, store and provider
+  // manager (F2); the handler routes through it and no longer forwards those
+  // per call. Tests that stub routeRequests still get the client's driver.
+  deps.refundClient ??= new RoutstrClient(
+    deps.walletAdapter as never,
+    (deps.storageAdapter ?? { getApiKey: () => undefined, flush: async () => {} }) as never,
+    (deps.discoveryAdapter ?? {}) as never,
+    "min",
+    "apikeys",
+    {
+      usageTrackingDriver: deps.usageTrackingDriver as never,
+      providerManager: deps.providerManager as never,
+      sdkStore: deps.store as never,
+      ...(deps.enclava ? { enclava: deps.enclava as never } : {}),
+    },
+  );
+  (deps.onClient as ((c: unknown) => void) | undefined)?.(deps.refundClient);
+  const server = createServer(createDaemonRequestHandler(deps as any));
+
   resources.push({ server, dir });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const address = server.address() as { port: number };
   const base = `http://127.0.0.1:${address.port}`;
-  return { driver, server, base, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
+  return { driver, server, base, refundClient: deps.refundClient, usage: deps.usageTrackingDriver, call: (path: string, init?: RequestInit) => fetch(`${base}${path}`, { ...init, headers: { "content-type": "application/json", ...(init?.headers as Record<string, string>) } }) };
 }
 
 async function seed(driver: RequestLifecycleDriver, clientId: string, modelId: string, status: number) {
@@ -138,6 +177,45 @@ describe("inference ingress lifecycle", () => {
     });
   });
 
+  const plain = "https://plain.example/";
+  it.each([false, true])("maps typed ineligibility with attemptStarted=%s", async (attemptStarted) => {
+    const { call } = await fixture({
+      ensureProvidersBootstrapped: async () => {},
+      routeRequests: async ({ lifecycle }: RouteRequestOptions) => {
+        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://pinned.example/" });
+        throw new EnclavaNotEligibleError("required", "not-pinned", plain);
+      },
+    });
+    const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
+    expect(response.status).toBe(attemptStarted ? 500 : 409);
+    const body = await response.json();
+    if (attemptStarted) {
+      expect(body).toMatchObject({ error_type: "internal_not_eligible" });
+      expect(body).not.toHaveProperty("baseUrl");
+    } else {
+      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: plain });
+    }
+  });
+
+  it.each([
+    [new EnclavaProviderPrewriteError("ENCLAVA_CHANNEL_UNVERIFIED", "internal details"), 502, "tee_appraisal_failed"],
+    [new ProviderPrewriteError("not an appraisal error"), 502, "upstream_unavailable"],
+    [new ProviderTopUpUnresolvedError(plain), 409, "provider_topup_unresolved"],
+  ] as const)("maps %s without conflating transport, appraisal and funding failures", async (error, status, errorType) => {
+    const { call } = await fixture({
+      ensureProvidersBootstrapped: async () => {},
+      routeRequests: async () => { throw error; },
+    });
+    const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
+    expect(response.status).toBe(status);
+    const body = await response.json();
+    expect(body).toMatchObject({ error_type: errorType });
+    if (errorType === "tee_appraisal_failed") {
+      expect(body).toMatchObject({ code: "ENCLAVA_CHANNEL_UNVERIFIED", error: expect.stringContaining("this request sent nothing") });
+      expect(JSON.stringify(body)).not.toMatch(/payment|internal details/i);
+    }
+  });
+
   it("keeps a typed insufficient-balance failure actionable (402 + message)", async () => {
     const { call } = await fixture({
       ensureProvidersBootstrapped: async () => {},
@@ -158,6 +236,8 @@ describe("inference ingress lifecycle", () => {
     expect(body.error_type).toBe("insufficient_balance");
     expect(body.required).toBe(12);
     expect(body.available).toBe(3);
+    expect(body.maxMintBalance).toBe(3);
+    expect(body.maxMintUrl).toBe("https://mint.example");
   });
 
   it("marks client disconnect during local preparation as aborted", async () => {
@@ -238,13 +318,26 @@ describe("lifecycle query endpoints", () => {
 });
 
 /** Uses the real SDK resolver/client/transport; adapters supply local state only. */
-async function routedFixture(mode: "success" | "passthrough" | "stream") {
+async function routedFixture(
+  mode: "success" | "passthrough" | "stream",
+  extra: {
+    enclava?: (node: string) => { mode: EnclavaMode; transport: EnclavaTransport };
+    routeRequests?: NonNullable<Parameters<typeof createDaemonRequestHandler>[0]["routeRequests"]>;
+  } = {},
+) {
   const usage = createMemoryUsageTrackingDriver();
   const upstreamBodies: string[] = [];
+  const upstreamRequests: string[] = [];
   const upstream = createServer(async (req, res) => {
+    upstreamRequests.push(`${req.method} ${req.url}`);
     if (req.url === "/v1/wallet/info") {
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ balance: 100000, reserved: 0, api_key: "sk-node-key" }));
+      return;
+    }
+    if (req.url === "/v1/wallet/refund") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ status: "paid", refund_id: "test-refund", recipient: "test-wallet", msats: "100000" }));
       return;
     }
     req.setEncoding("utf8");
@@ -272,6 +365,7 @@ async function routedFixture(mode: "success" | "passthrough" | "stream") {
   };
   const storageAdapter = {
     getApiKey: () => ({ key: "sk-node-key", balance: 100, reserved: 0 }),
+    getCachedReceiveTokens: () => [], removeApiKey() {},
     getApiKeyDistribution: () => [{ baseUrl: node, amount: 100, reserved: 0 }],
     flush: async () => {}, updateApiKeyBalance() {}, touchApiKeyLastUsed() {},
   };
@@ -280,14 +374,19 @@ async function routedFixture(mode: "success" | "passthrough" | "stream") {
     recordSuccess() {}, markFailed() {},
     getFailedProviders: () => new Set(),
   };
+  const store = await makeStore();
+  store.getState().setApiKeys([{ baseUrl: node, key: "sk-node-key", balance: 100, reserved: 0 }]);
   const daemon = await fixture({
+    store,
     usageTrackingDriver: usage,
     provider: node, mode: "apikeys", ensureProvidersBootstrapped: async () => {},
     modelManager: { getBaseUrls: () => [node], getAllCachedModels: () => ({ [node]: [model] }) },
     discoveryAdapter, storageAdapter, providerManager,
     walletAdapter: { getBalances: async () => ({ "https://mint.example": 100 }), getActiveMintUrl: () => "https://mint.example" },
+    ...(extra.routeRequests ? { routeRequests: extra.routeRequests } : {}),
+    ...(extra.enclava ? { enclava: extra.enclava(node) } : {}),
   });
-  return { ...daemon, usage, upstreamBodies, closeUpstream: async () => {
+  return { ...daemon, node, usage, upstreamBodies, upstreamRequests, closeUpstream: async () => {
     upstream.closeAllConnections();
     await new Promise<void>((resolve) => upstream.close(() => resolve()));
   } };
@@ -433,9 +532,11 @@ describe("real SDK routed responses", () => {
 
 it.each(["/v1/chat/completions", "/v1/responses", "/v1/messages"])("reads session identity without altering router inputs on %s", async (path) => {
   const usage = createMemoryUsageTrackingDriver();
+  const client: { current?: unknown } = {};
   const { call } = await fixture({
     usageTrackingDriver: usage,
     ensureProvidersBootstrapped: async () => {},
+    onClient: (c: unknown) => { client.current = c; },
     routeRequests: async (options: any) => {
       for (const name of ["x-session-id", "session-id", "session_id", "x-client-request-id", "x-session-affinity", "x-opencode-session"]) {
         expect(options.headers[name]).toBe(name === "x-session-id" ? "local-session" : "alias");
@@ -444,11 +545,138 @@ it.each(["/v1/chat/completions", "/v1/responses", "/v1/messages"])("reads sessio
       expect(options.requestBody.prompt_cache_key).toBe("body-cache");
       expect(options.requestBody.session_id).toBe("body-session");
       expect(options.requestBody.metadata).toEqual({ sessionId: "metadata-session", purpose: "test" });
-      await options.usageTrackingDriver.append({ id: path, timestamp: Date.now(), modelId: "test", baseUrl: "https://node", promptTokens: 1, completionTokens: 1, totalTokens: 2, cost: 0, satsCost: 1 });
+      // The daemon's contract: the session label travels on the call, for the
+      // SDK client to stamp onto its own usage rows (the wrapper is gone).
+      expect(options.sessionId).toBe("local-session");
+      expect(options.client).toBe(client.current);
+      // And the per-call copies that used to shadow the client's are gone.
+      expect(options.usageTrackingDriver).toBeUndefined();
+      expect(options.providerManager).toBeUndefined();
+      expect(options.sdkStore).toBeUndefined();
       return new Response(JSON.stringify({ id: "response" }), { headers: { "content-type": "application/json" } });
     },
   });
   const response = await call(path, { method: "POST", headers: { "x-session-id": "local-session", "session-id": "alias", session_id: "alias", "x-client-request-id": "alias", "x-session-affinity": "alias", "x-opencode-session": "alias", "x-unrelated": "preserved" }, body: JSON.stringify({ model: "test", messages: [], session_id: "body-session", prompt_cache_key: "body-cache", metadata: { sessionId: "metadata-session", purpose: "test" } }) });
   expect(response.status).toBe(200);
-  expect((await usage.list())[0]?.sessionId).toBe("local-session");
+});
+
+function stubTransport(pin: string, fetch: EnclavaTransport["fetch"]): EnclavaTransport {
+  return {
+    pinnedOrigins: () => [pin],
+    isPinned: (base) => new URL(base).origin === pin,
+    fetch,
+    assertReady: async () => { throw new Error("no appraisal expected"); },
+    prime: async () => new Map(),
+  };
+}
+
+describe("one client carries identity and routing (D3)", () => {
+  const chatBody = JSON.stringify({ model: "model", messages: [{ role: "user", content: "hi" }] });
+  /** The SDK records usage after the response is handed out; poll like the cache-key test does. */
+  async function awaitRows(driver: ReturnType<typeof createMemoryUsageTrackingDriver>, count: number) {
+    let rows = await driver.list();
+    for (let i = 0; rows.length < count && i < 200; i++) {
+      await Bun.sleep(5);
+      rows = await driver.list();
+    }
+    return rows;
+  }
+
+  it("keeps two concurrent sessions in distinct usage rows, sessionId buckets and SDK log prefixes", async () => {
+    const { logger } = await import("../../utils/logger");
+    const lines: string[][] = [];
+    const spy = vi.spyOn(logger, "log").mockImplementation((...args: unknown[]) => { lines.push(args.map(String)); });
+    const { call, usage, closeUpstream } = await routedFixture("success");
+    try {
+      const sessions = ["session-a", "session-b"];
+      const ids = await Promise.all(sessions.map(async (sessionId) => {
+        const result = await call("/v1/chat/completions", { method: "POST", headers: { "x-session-id": sessionId }, body: chatBody });
+        expect(result.status).toBe(200);
+        await result.text();
+        return result.headers.get("x-routstr-sdk-request-id")!;
+      }));
+      expect(new Set(ids).size).toBe(2);
+      const rows = await awaitRows(usage, 2);
+      expect(rows).toHaveLength(2);
+      expect(rows.map((row) => [row.sessionId, row.requestId]).sort()).toEqual(sessions.map((session, i) => [session, ids[i]]));
+      const buckets = await usage.aggregate({ groupBy: "sessionId" });
+      expect(buckets.map((row) => [row.group, row.requests]).sort()).toEqual(sessions.map((session) => [session, 1]));
+      // This message is emitted inside RoutstrClient, not by the HTTP handler.
+      const attempts = lines.filter(([, message]) => message?.startsWith("Attempting provider"));
+      expect(attempts.map(([prefix]) => prefix).sort()).toEqual(ids.map((id) => `[req:${id}]`).sort());
+    } finally {
+      spy.mockRestore();
+      await closeUpstream();
+    }
+  });
+
+  it("off with a pinned origin routes over plain HTTP and never calls transport.fetch", async () => {
+    const fetch = vi.fn(() => { throw new Error("transport must not be used in off mode"); });
+    const { call, node, refundClient, usage, closeUpstream } = await routedFixture("success", {
+      enclava: (base) => ({ mode: "off", transport: stubTransport(new URL(base).origin, fetch) }),
+    });
+    try {
+      expect((refundClient as RoutstrClient).isEnclavaPinned(node)).toBe(true);
+      const response = await call("/v1/chat/completions", { method: "POST", body: chatBody });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ id: "gen-node-response" });
+      expect(await awaitRows(usage, 1)).toHaveLength(1);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { await closeUpstream(); }
+  });
+
+  it("refuses a forced unpinned provider with 409 before any upstream fetch", async () => {
+    const fetch = vi.fn(() => { throw new Error("no provider fetch expected"); });
+    const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: () => ({ mode: "required", transport: stubTransport("https://pin.example", fetch) }),
+    });
+    try {
+      const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
+      expect(response.status).toBe(409);
+      expect(await response.json()).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: node });
+      expect((await driver.getTrace(response.headers.get("x-routstr-sdk-request-id")!))?.attempts).toEqual([]);
+      expect(upstreamRequests).toEqual([]);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally { await closeUpstream(); }
+  });
+
+  it("required governs routing, not payments: a refund at an unpinned provider still goes over unattested HTTP", async () => {
+    const fetch = vi.fn((): ReturnType<EnclavaTransport["fetch"]> => (url, init) => globalThis.fetch(url, init));
+    const { call, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: () => ({ mode: "required", transport: stubTransport("https://pin.example", fetch) }),
+    });
+    try {
+      const response = await call("/refund", { method: "POST", body: '{"mintUrl":"https://mint.example"}' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ output: { results: [{ baseUrl: node, success: true }] } });
+      expect(upstreamRequests).toContain("POST /v1/wallet/refund");
+      expect(fetch).toHaveBeenCalledWith(node, "required");
+    } finally { await closeUpstream(); }
+  });
+
+  it("the handler forwards the daemon's client and none of the per-call copies (F2)", async () => {
+    let seen: Record<string, unknown> | undefined;
+    const { call, refundClient } = await routedFixture("success", {
+      routeRequests: (async (options: any) => {
+        seen = options;
+        return new Response(JSON.stringify({ id: "stub" }), { headers: { "content-type": "application/json" } });
+      }) as never,
+    });
+    expect((await call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody })).status).toBe(200);
+    // The very instance the daemon constructed, carrying its own usage driver,
+    // store and provider manager; the SDK ignores per-call copies once a
+    // client is supplied, so none may ride along.
+    expect(seen!.client).toBe(refundClient);
+    for (const shadow of ["usageTrackingDriver", "sdkStore", "providerManager", "requestResponseLogSink", "mode"]) {
+      expect(seen![shadow]).toBeUndefined();
+    }
+  });
+
+  it("with the real SDK, usage rows land in the client's driver (F2 end to end)", async () => {
+    const { call, usage } = await routedFixture("success");
+    expect((await call("/v1/chat/completions", { method: "POST", headers: { "x-api-key": "sk-test-client" }, body: chatBody })).status).toBe(200);
+    const rows = await awaitRows(usage, 1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.modelId).toBe("model");
+  });
 });

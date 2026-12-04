@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { beginRequestLifecycle } from "@routstr/sdk";
+import { beginRequestLifecycle } from "@routstr/sdk/bun";
 import { createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
 

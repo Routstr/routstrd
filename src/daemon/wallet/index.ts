@@ -1,5 +1,5 @@
 import { getTokenMetadata } from "@cashu/cashu-ts";
-import { InsufficientBalanceError } from "@routstr/sdk";
+import { InsufficientBalanceError } from "@routstr/sdk/bun";
 import { WalletConnect } from "applesauce-wallet-connect";
 import { WalletBaseError } from "applesauce-wallet-connect/helpers/error";
 import { RelayPool } from "applesauce-relay";

@@ -207,6 +207,40 @@ Clear all active cooldowns and failure strikes so every provider is retried now:
 routstrd cooldowns --reset
 ```
 
+### Enclava TEE routing
+
+Use `routstrd providers tee` to see the running daemon’s mode, approved origins,
+local identity checks, and the number of origins allowed by that TEE policy.
+`routstrd providers list` marks pinned and TEE-ineligible rows separately from
+review and reachability status.
+
+| Mode | Routing policy |
+| --- | --- |
+| `off` (default) | No TEE restriction or appraisal, even for pinned origins. |
+| `auto` | No TEE restriction; appraise the connection when a pinned origin is selected. Without pins, attestation is inactive. |
+| `required` (`tee-only`) | Select only pinned origins and fail closed if attestation fails. Requires configured trust and at least one pin. |
+| `exclude` | Do not route to pinned origins. Without pins, there is nothing to exclude. |
+
+Set the mode with `routstrd providers tee <mode>`. The running daemon saves it
+for the next restart. The switch does no network work: it does not query Nostr
+relays, contact providers or mints, or perform an appraisal. For `required` it
+checks signed identity evidence already stored locally and leaves explicitly
+disabled providers disabled. If the evidence is missing or does not match,
+`--force` can save the policy anyway; it does not bypass request-time attestation.
+An appraisal applies only to the connection on which it was performed.
+
+The switch applies to future requests; in-flight requests keep the policy they
+started with. Mode governs routing, not payments or spending limits. For example,
+a refund of an existing balance at an unpinned provider can still go out over an
+unattested connection in `required` mode.
+
+Configure trust under `enclava` in `~/.routstrd/config.json`. The operator supplies
+`verifier` (`jsPath`, `jsSha256`, `wasmPath`, `wasmSha256`) and `pins` (each with
+`origin`, `coordinate`, `releasePubkey`, `imageRepository`, `policyPath`, and
+`policySha256`). Use verifier and policy files and hashes you have approved;
+do not adopt trust material from a provider’s advertisement. Trust is
+hash-checked at startup, even in `off`, so switching does not reload it.
+
 ### Offline Cashu sends
 
 Use `--offline` to create a token directly from existing proofs, without a

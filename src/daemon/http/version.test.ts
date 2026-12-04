@@ -93,3 +93,29 @@ describe("GET /version", () => {
   });
 
 });
+
+describe("GET /version with an unreadable config", () => {
+  it("answers 500 config_unreadable with the path instead of a bare 500", async () => {
+    // /version reads config.json per request (the updateCheck flag). A file
+    // the operator broke must surface as the server-side fault it is. The
+    // real loader is covered in config-store.unreadable.test.ts; here the
+    // dependency boundary carries the same error class the loader throws.
+    const { ConfigUnreadableError } = await import("../config-store");
+    const error = new ConfigUnreadableError("/x/config.json", new SyntaxError("Unexpected token"));
+    const handler = createDaemonRequestHandler({
+      loadUpdateState: () => null,
+      // `updateChecksEnabled` is the seam the /version read goes through.
+      updateChecksEnabled: () => {
+        throw error;
+      },
+    } as any);
+    const res = makeRes();
+    await handler(makeReq("GET", "/version"), res);
+    expect(res.status).toBe(500);
+    expect(res.json()).toEqual({
+      error: error.message,
+      error_type: "config_unreadable",
+      path: "/x/config.json",
+    });
+  });
+});

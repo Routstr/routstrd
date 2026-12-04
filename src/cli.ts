@@ -38,6 +38,8 @@ import {
   formatProviderList,
   type ProviderListOutput,
 } from "./utils/provider-reachability";
+import { TEE_MODES, type TeeSurface } from "./daemon/enclava";
+import type { EnclavaPinIdentityCheck } from "@routstr/sdk/bun";
 import { waitForDaemonToExit } from "./utils/daemon-stop";
 import {
   listClientsAction,
@@ -1794,6 +1796,39 @@ providersCmd
   });
 
 providersCmd
+  .command("tee [mode]")
+  .description("Show or set routing policy (off, auto, required, exclude; tee-only means required)")
+  .option("--force", "Switch to required even if local pin identity checks fail")
+  .action(async (arg: string | undefined, { force }: { force?: boolean }) => {
+    // Do not auto-start: startup may contact discovery relays. This command
+    // only examines or updates policy on an already-running daemon.
+    if (arg === undefined) {
+      if (force) throw new Error("--force requires a mode.");
+      const result = await callDaemon("/providers/tee");
+      if (result.error) throw new Error(result.error);
+      const output = result.output as TeeSurface & { identities: EnclavaPinIdentityCheck[] };
+      console.log(`TEE: ${output.mode} (${output.pinned.length} pinned)`);
+      console.log(`TEE-eligible origins: ${output.eligible.length}`);
+      console.log(output.pinned.length ? "Approved origins (stored identity evidence only):" : "No pins configured.");
+      for (const identity of output.identities) {
+        console.log(identity.ok
+          ? `  - ${identity.origin}: verified (${identity.imageDigest})`
+          : `  - ${identity.origin}: ${identity.code} — ${identity.reason}`);
+      }
+      return;
+    }
+
+    const mode = TEE_MODES.find((mode) => mode === (arg === "tee-only" ? "required" : arg));
+    if (!mode) throw new Error("TEE mode must be one of off, auto, required, exclude (or tee-only).");
+    const result = await callDaemon("/providers/tee", { method: "POST", body: { mode, force: force === true } });
+    if (result.error) throw new Error(result.error);
+    const output = result.output as { mode: string; warning?: string };
+    console.log(`TEE mode: ${output.mode}. Applies to future requests; in-flight work keeps its starting policy.`);
+    console.log("This changes routing policy, not spending limits.");
+    if (output.warning) console.log(output.warning);
+  });
+
+providersCmd
   .command("disable <targets...>")
   .description(
     "Disable providers by index or by Nostr review label (e.g., routstrd providers disable 1 3 6, or routstrd providers disable sandbox)",
@@ -1883,6 +1918,7 @@ providersCmd
       | {
           message: string;
           enabled: string[];
+          enabledButIneligible?: string[];
           remainingDisabled?: string[];
           enabledReviewLabels?: string[];
           enabledLabels?: string[];
@@ -1894,7 +1930,8 @@ providersCmd
     if (output) {
       console.log(output.message);
       for (const url of output.enabled) {
-        console.log(`  - ${url}`);
+        const suffix = output.enabledButIneligible?.includes(url) ? " (enabled but not eligible)" : "";
+        console.log(`  - ${url}${suffix}`);
       }
       for (const url of output.remainingDisabled ?? []) {
         console.log(`  - Remains disabled (effective policy): ${url}`);

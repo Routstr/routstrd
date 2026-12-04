@@ -1,5 +1,5 @@
 import { describe, it, expect } from "bun:test";
-import { ProviderManager, clearModelPathsCache, type SdkStore } from "@routstr/sdk";
+import { ProviderManager, clearModelPathsCache, type SdkStore } from "@routstr/sdk/bun";
 import { createModelService } from "./models";
 
 /**

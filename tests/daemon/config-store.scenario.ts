@@ -4,12 +4,14 @@ import {
   chmodSync,
   existsSync,
   readdirSync,
+  readFileSync,
   statSync,
   writeFileSync,
 } from "fs";
 
 const { CONFIG_DIR, CONFIG_FILE } = await import("../../src/utils/config");
 const {
+  ConfigUnreadableError,
   ensureDirs,
   ensureDirsSync,
   loadDaemonConfig,
@@ -99,11 +101,25 @@ switch (scenario) {
   }
 
   case "corrupt-json": {
+    // F1: a file the daemon cannot parse must never be replaced by defaults.
     ensureDirsSync();
     writeFileSync(CONFIG_FILE, "{ not json");
-    const loaded = await loadDaemonConfig();
-    assert(loaded.port === 8008, "did not fall back to defaults");
-    assert(existsSync(CONFIG_FILE), "config file vanished");
+    let threw = false;
+    try {
+      await loadDaemonConfig();
+    } catch (error) {
+      threw = error instanceof ConfigUnreadableError;
+    }
+    assert(threw, "did not throw ConfigUnreadableError");
+    assert(readFileSync(CONFIG_FILE, "utf-8") === "{ not json", "config file was rewritten");
+    let syncThrew = false;
+    try {
+      loadDaemonConfigSync();
+    } catch (error) {
+      syncThrew = error instanceof ConfigUnreadableError;
+    }
+    assert(syncThrew, "sync loader did not throw ConfigUnreadableError");
+    assert(readFileSync(CONFIG_FILE, "utf-8") === "{ not json", "config file was rewritten by sync loader");
     break;
   }
 

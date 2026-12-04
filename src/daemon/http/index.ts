@@ -1,4 +1,12 @@
-import { readSessionIdentity, withSessionIdentity } from "./session-identity";
+import { readSessionIdentity } from "./session-identity";
+import {
+  switchTeeMode,
+  teeSurface,
+  isTeeEligible,
+  TEE_MODES,
+  type TeeMode,
+  type TeeSurface,
+} from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { randomBytes } from "crypto";
@@ -6,13 +14,18 @@ import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
 import { StringDecoder } from "node:string_decoder";
 import {
+  checkEnclavaPinIdentity,
+  type EnclavaProviderPin,
   routeRequests,
   beginRequestLifecycle,
   shouldTrackRequestLifecycle,
-  InsufficientBalanceError,
+  isEnclavaNotEligibleError,
+  isEnclavaPrewriteError,
+  isInsufficientBalanceError,
+  isProviderTopUpUnresolvedError,
   ProviderManager,
-} from "@routstr/sdk";
-import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk";
+} from "@routstr/sdk/bun";
+import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
@@ -20,7 +33,7 @@ import { logger } from "../../utils/logger";
 import { VERSION } from "../../version";
 import type { ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
-import { loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
+import { ConfigUnreadableError, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
 import {
   WalletHttpError,
   type WalletClient,
@@ -77,8 +90,17 @@ type WalletStatusOutput = {
   walletState: WalletRuntimeState;
   balances?: Record<string, number>;
   mode: ClientMode;
+  /** Enclava routing policy. Additive: existing keys are unchanged. */
+  tee: TeeSurface;
   error?: string;
 };
+
+/**
+ * One transition at a time. Chained on a module-level promise so two CLI
+ * invocations serialize, and the chain always
+ * stays resolved so one refusal cannot wedge later switches.
+ */
+let teeTransition: Promise<unknown> = Promise.resolve();
 
 type DaemonDeps = {
   provider: string | null;
@@ -131,6 +153,14 @@ type DaemonDeps = {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: () => Promise<void>;
+  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  enclavaPins?: readonly EnclavaProviderPin[];
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
 };
 
 /**
@@ -293,6 +323,14 @@ function respondWithError(
     return;
   }
 
+  // Admin and /version handlers re-read config.json per request. An unreadable
+  // file is a server-side fault, not a caller error: say so, with the path,
+  // rather than a bare 500 that reads like a handler bug.
+  if (error instanceof ConfigUnreadableError) {
+    sendJson(res, 500, { error: error.message, error_type: "config_unreadable", path: error.path });
+    return;
+  }
+
   sendJson(res, fallbackStatus, { error: toErrorMessage(error) });
 }
 
@@ -402,6 +440,8 @@ type ProviderRow = {
   lastModelFetchAt: number | null;
   modelCount: number;
   unreachableReason?: string;
+  tee: boolean;
+  teeEligible: boolean;
 };
 
 /**
@@ -454,10 +494,15 @@ function buildProviderRows(deps: DaemonDeps): ProviderRow[] {
     modelsFromAllProviders: deps.discoveryAdapter.getCachedModels(),
   });
 
+  const mode = currentTeeMode(deps);
+  const pinned = pinnedTeeOrigins(deps);
   const rows = baseUrlsList.map((baseUrl, discoveryIndex) => {
+    const tee = pinned.includes(safeOrigin(baseUrl) ?? "");
     const verdict = reachability[discoveryIndex];
     return {
       baseUrl,
+      tee,
+      teeEligible: isTeeEligible(mode, tee),
       disabled: inSet(disabledProviders, baseUrl),
       manuallyDisabled: inSet(manuallyDisabled, baseUrl),
       manuallyEnabled: inSet(manuallyEnabled, baseUrl),
@@ -495,10 +540,57 @@ function providerIndexRange(rows: ProviderRow[]): string {
   return rows.length === 0 ? "none — no providers discovered" : `1-${rows.length}`;
 }
 
+function currentTeeMode(deps: DaemonDeps): TeeMode {
+  return deps.refundClient?.getEnclavaMode?.() ?? "off";
+}
+
+function pinnedTeeOrigins(deps: DaemonDeps): string[] {
+  return (deps.enclavaPins ?? []).map((pin) => pin.origin);
+}
+
+/** The `tee` block /status and /providers share. */
+function currentTeeSurface(deps: DaemonDeps): TeeSurface {
+  const origins: readonly string[] = deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? [];
+  return teeSurface(currentTeeMode(deps), pinnedTeeOrigins(deps),
+    origins.map(safeOrigin).filter((o): o is string => !!o));
+}
+
+function safeOrigin(baseUrl: string): string | undefined {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Adapter wiring for one mode transition; the transition itself is pure. */
+function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
+  return switchTeeMode({
+    mode,
+    force,
+    pins: deps.enclavaPins ?? [],
+    hasTransport: !!deps.enclavaPins,
+    manuallyDisabled: (deps.discoveryAdapter.getManuallyDisabledProviders?.() ?? []) as string[],
+    manuallyEnabled: (deps.discoveryAdapter.getManuallyEnabledProviders?.() ?? []) as string[],
+    setManuallyEnabled: (origins) => {
+      deps.discoveryAdapter.setManuallyEnabledProviders?.(origins);
+      deps.store.getState().setManuallyEnabledProviders(origins);
+    },
+    verify: (pin) => checkEnclavaPinIdentity(deps.modelManager, pin),
+    currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
+    setMode: (next) => deps.refundClient.setEnclavaMode(next),
+    persist: deps.persistTeeMode ?? ((next) => {
+      const config = loadDaemonConfigSync();
+      saveDaemonConfig({ ...config, enclava: { ...(config.enclava ?? {}), mode: next } });
+    }),
+  });
+}
+
 async function buildStatusOutput(
   deps: DaemonDeps,
 ): Promise<WalletStatusOutput> {
   const mode = getCurrentMode(deps);
+  const tee = currentTeeSurface(deps);
 
   try {
     const walletState = await deps.walletClient.getStatus();
@@ -508,6 +600,7 @@ async function buildStatusOutput(
         wallet: "recovering",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -517,6 +610,7 @@ async function buildStatusOutput(
         wallet: "error",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -528,6 +622,7 @@ async function buildStatusOutput(
       walletState,
       balances,
       mode,
+      tee,
     };
   } catch (error) {
     return {
@@ -535,6 +630,7 @@ async function buildStatusOutput(
       wallet: "error",
       walletState: "ERROR",
       mode,
+      tee,
       error: toErrorMessage(error),
     };
   }
@@ -699,6 +795,14 @@ export function createDaemonRequestHandler(deps: {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: () => Promise<void>;
+  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  enclavaPins?: readonly EnclavaProviderPin[];
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
   /** Reads the cached update state for GET /version; defaults to the on-disk cache. */
   loadUpdateState?: () => UpdateState | null;
   updateChecksEnabled?: () => boolean;
@@ -806,8 +910,16 @@ export function createDaemonRequestHandler(deps: {
     // cache on its own schedule, so CLI/TUI clients just read it.
     if (req.method === "GET" && url.pathname === "/version") {
       const state = (deps.loadUpdateState ?? readUpdateState)();
-      const enabled = (deps.updateChecksEnabled ??
-        (() => loadDaemonConfigSync().updateCheck !== false))();
+      let enabled: boolean;
+      try {
+        enabled = (deps.updateChecksEnabled ??
+          (() => loadDaemonConfigSync().updateCheck !== false))();
+      } catch (error) {
+        // Not inside respond(); without this an unreadable config.json would
+        // escape the handler instead of answering.
+        respondWithError(res, error);
+        return;
+      }
       sendJson(res, 200, {
         output: {
           version: VERSION,
@@ -2078,6 +2190,46 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/providers/tee") {
+      const tee = currentTeeSurface(deps);
+      const identities = (deps.enclavaPins ?? []).map((pin) =>
+        checkEnclavaPinIdentity(deps.modelManager, pin),
+      );
+      sendJson(res, 200, { output: { ...tee, identities } });
+      return;
+    }
+
+    // Enclava routing policy. Changes which providers may be selected and
+    // nothing else: no socket, no appraisal, no spending effect. Every later
+    // request appraises its own socket; a PASS is socket-bound and cannot
+    // authorize later traffic.
+    if (req.method === "POST" && url.pathname === "/providers/tee") {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req, maxRequestBytes);
+      } catch (error) {
+        respondWithError(res, error, 400);
+        return;
+      }
+      // Serialize validation, the local check and persistence with other switches.
+      const task = teeTransition.then(() => {
+        const mode = TEE_MODES.find((mode) => mode === body?.mode);
+        if (!mode) return {
+          status: 400,
+          payload: {
+            error: "mode must be one of off, auto, required, exclude",
+            error_type: "invalid_request_error",
+          },
+        };
+        return runTeeSwitch(deps, mode, body.force === true);
+      });
+      teeTransition = task.then(() => undefined, () => undefined);
+      const outcome = await task;
+      if ("warning" in outcome && outcome.warning) logger.warn(outcome.warning);
+      sendJson(res, outcome.status, outcome.payload);
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/providers/enable") {
       try {
         const bodyText = await readBody(req, maxRequestBytes);
@@ -2188,6 +2340,10 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
+        // A newly enabled pinned origin must have its signed identity loaded
+        // before it can be selected; prime without touching a socket.
+        if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
+
         // Recompute the review verdict so a label-based enable takes effect
         // now rather than on the next scheduled review pass.
         const reviewed =
@@ -2201,7 +2357,18 @@ export function createDaemonRequestHandler(deps: {
         const effectiveDisabled = new Set<string>(deps.discoveryAdapter.getDisabledProviders());
         const enabled = toEnable.filter((url) => !effectiveDisabled.has(url));
         const remainingDisabled = toEnable.filter((url) => effectiveDisabled.has(url));
-        const parts = [`${enabled.length} targeted provider(s) currently enabled.`];
+        const pinned = pinnedTeeOrigins(deps);
+        const mode = currentTeeMode(deps);
+        const enabledButIneligible = enabled.filter((url) =>
+          !isTeeEligible(mode, pinned.includes(safeOrigin(url) ?? "")),
+        );
+        const eligibleEnabled = enabled.length - enabledButIneligible.length;
+        const parts = enabledButIneligible.length > 0
+          ? [`${enabledButIneligible.length} targeted provider(s) enabled but not eligible in TEE mode ${mode}.`]
+          : [`${eligibleEnabled} targeted provider(s) currently enabled.`];
+        if (enabledButIneligible.length > 0 && eligibleEnabled > 0) {
+          parts.push(`${eligibleEnabled} targeted provider(s) enabled and TEE-eligible.`);
+        }
         if (hasLabels) {
           parts.push(`Review-label opt-in requested: ${labels.join(", ")}. Manual overrides and default labels are preserved.`);
         }
@@ -2215,6 +2382,7 @@ export function createDaemonRequestHandler(deps: {
             output: {
               message: parts.join(" "),
               enabled,
+              ...(enabledButIneligible.length > 0 ? { enabledButIneligible } : {}),
               remainingDisabled,
               skipped: skippedIndices,
               matchedUrls: labelMatch?.matchedUrls ?? [],
@@ -2582,6 +2750,7 @@ export function createDaemonRequestHandler(deps: {
               // Nodes the filter dropped; zero when `all=true`.
               hiddenCount: rows.length - providers.length,
               includeUnreachable,
+              tee: currentTeeSurface(deps),
             },
           }),
         );
@@ -2852,6 +3021,14 @@ export function createDaemonRequestHandler(deps: {
     res.setHeader("x-routstr-sdk-request-id", lifecycle.requestId);
     const reqLogger = makeSdkLogger(`req:${lifecycle.requestId}`);
     let handedToSdk = false;
+    let attemptStarted = false;
+    const sdkLifecycle = {
+      ...lifecycle,
+      beginAttempt: (input: Parameters<typeof lifecycle.beginAttempt>[0]) => {
+        attemptStarted = true;
+        return lifecycle.beginAttempt(input);
+      },
+    };
     const finishLocal = async (httpStatus: number, errorMessage: string) => {
       const aborted = abortController.signal.aborted;
       await lifecycle.finish({ outcome: aborted ? "aborted" : "failed", httpStatus: aborted ? undefined : httpStatus, errorMessage: aborted ? "Request aborted." : errorMessage });
@@ -2948,28 +3125,24 @@ export function createDaemonRequestHandler(deps: {
 
       handedToSdk = true;
       const response = await (deps.routeRequests ?? routeRequests)({
-        lifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
+        lifecycle: sdkLifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
         modelId,
         requestBody,
         path: forwardedPath,
         forcedProvider,
         autoModelPath: settings.autoModelPath,
         headers: incomingHeaders,
+        client: deps.refundClient,
         walletAdapter: deps.walletAdapter,
         storageAdapter: deps.storageAdapter,
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        // The SDK has one payment mode since the per-request X-Cashu removal;
-        // `deps.mode` is kept for the daemon's own config compatibility but is
-        // no longer forwarded.
-        usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
-        sdkStore: deps.store,
-        providerManager: deps.providerManager,
+        // Per-request identity travels on the call; the usage driver,
+        // provider manager and log sink are the client's (F2), so they are
+        // deliberately not repeated here.
+        sessionId,
         logger: reqLogger,
-        ...(deps.requestResponseLogSink
-          ? { requestResponseLogSink: deps.requestResponseLogSink }
-          : {}),
         ...(deps.routstrPubkey ? { routstrPubkey: deps.routstrPubkey } : {}),
         ...(deps.routstrModelsPubkey
           ? { routstrModelsPubkey: deps.routstrModelsPubkey }
@@ -3045,27 +3218,60 @@ export function createDaemonRequestHandler(deps: {
       const nodeRequestId = (error as { nodeRequestId?: unknown })?.nodeRequestId;
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
       reqLogger.error(`Error: ${message}`);
-      if (!handedToSdk) await finishLocal(error instanceof InsufficientBalanceError ? 402 : 500, "Local inference preparation failed.");
+      const notEligible = isEnclavaNotEligibleError(error);
+      const appraisalFailed = isEnclavaPrewriteError(error);
+      const topUpUnresolved = isProviderTopUpUnresolvedError(error);
+      const insufficientBalance = isInsufficientBalanceError(error);
+      if (!handedToSdk) {
+        await finishLocal(notEligible || topUpUnresolved ? 409 : appraisalFailed ? 502 : insufficientBalance ? 402 : 500,
+          "Local inference preparation failed.");
+      }
       if (res.headersSent || res.destroyed) { res.destroy(); return; }
 
-      if (error instanceof InsufficientBalanceError) {
-        const balanceError = error as {
-          required?: number;
-          available?: number;
-          maxMintBalance?: number;
-          maxMintUrl?: string;
-        };
-        res.writeHead(402, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
+      if (notEligible) {
+        // Handing a request to the SDK is not an attempt: provider selection
+        // and the per-attempt guard can reject it before opening a socket.
+        if (attemptStarted) {
+          sendJson(res, 500, {
+            error: "Provider selection disagreed with the Enclava routing policy.",
+            error_type: "internal_not_eligible",
+            request_id: lifecycle.requestId,
+          });
+        } else {
+          sendJson(res, 409, {
             error: message,
-            error_type: "insufficient_balance",
-            required: balanceError.required,
-            available: balanceError.available,
-            maxMintBalance: balanceError.maxMintBalance,
-            maxMintUrl: balanceError.maxMintUrl,
-          }),
-        );
+            error_type: "tee_not_eligible",
+            mode: error.mode,
+            reason: error.reason,
+            baseUrl: error.baseUrl,
+          });
+        }
+        return;
+      }
+
+      if (appraisalFailed) {
+        sendJson(res, 502, {
+          error: "TEE appraisal failed; this request sent nothing on the failed provider operation.",
+          error_type: "tee_appraisal_failed",
+          code: error.code,
+        });
+        return;
+      }
+
+      if (topUpUnresolved) {
+        sendJson(res, 409, { error: message, error_type: "provider_topup_unresolved" });
+        return;
+      }
+
+      if (insufficientBalance) {
+        sendJson(res, 402, {
+          error: message,
+          error_type: "insufficient_balance",
+          required: error.required,
+          available: error.available,
+          maxMintBalance: error.maxMintBalance,
+          maxMintUrl: error.maxMintUrl,
+        });
         return;
       }
 

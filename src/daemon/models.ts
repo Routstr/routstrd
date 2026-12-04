@@ -19,7 +19,7 @@ import {
   WARM_COST_BASKET,
   type NodeModelPaths,
   type SdkStore,
-} from "@routstr/sdk";
+} from "@routstr/sdk/bun";
 import type { ExposedModel } from "./types";
 import { logger } from "../utils/logger";
 import {
