@@ -110,6 +110,18 @@ type DaemonDeps = {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: ClientMode;
   /** Nostr hex pubkey for routstr review/audit events (kind 38425). */
@@ -640,6 +652,18 @@ export function createDaemonRequestHandler(deps: {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1450,6 +1474,91 @@ export function createDaemonRequestHandler(deps: {
               message: `Auto model path ${enabled ? "enabled" : "disabled"}.`,
               autoModelPath: settings.autoModelPath,
               configured: enabled,
+            },
+          };
+        });
+        return;
+      }
+    }
+
+    // ── Local (identity-authored) model-path whitelist ────────────────
+    // Mirrors `providers enable|disable|nostr-sync`: the local tier is the
+    // operator's intent, the configured author's policy is the default. The
+    // GET view always reports the *effective* tier so "my list did nothing"
+    // and "there is no list" stay distinguishable.
+    if (url.pathname === "/model-paths/policy") {
+      if (req.method === "GET") {
+        await respond(res, async () => {
+          const modelId = url.searchParams.get("model");
+          if (!modelId) throw new WalletHttpError(400, "'model' is required.");
+          if (!deps.getModelPathPolicySource) {
+            throw new WalletHttpError(501, "This daemon does not support policy inspection.");
+          }
+          const { source, policy } = deps.getModelPathPolicySource(modelId);
+          return {
+            output: {
+              model: modelId,
+              source,
+              local: source === "local" || source === "unpinned",
+              policy: policy ?? null,
+              identityConfigured: Boolean(
+                (deps.modelManager as any).getIdentityPubkey?.(),
+              ),
+            },
+          };
+        });
+        return;
+      }
+
+      if (req.method === "POST" || req.method === "PATCH") {
+        await respond(res, async () => {
+          const body = await readJsonBody(req, maxRequestBytes);
+          const models = body.models;
+          // An explicit write must not be guessable: a typo'd payload would
+          // otherwise silently clear every local override.
+          if (models === null || typeof models !== "object" || Array.isArray(models)) {
+            throw new WalletHttpError(400, "'models' must be an object.");
+          }
+          const mergeLocal = req.method === "PATCH";
+          const remove = body.remove;
+          if (
+            remove !== undefined &&
+            (!Array.isArray(remove) ||
+              remove.some((key) => typeof key !== "string" || !key.trim()))
+          ) {
+            throw new WalletHttpError(400, "'remove' must be an array of model ids.");
+          }
+          const removed = (remove ?? []) as string[];
+          if (mergeLocal && Object.keys(models).length === 0 && removed.length === 0) {
+            throw new WalletHttpError(
+              400,
+              "PATCH requires at least one model to set or remove.",
+            );
+          }
+          if (!deps.setLocalModelPaths) {
+            throw new WalletHttpError(501, "This daemon does not support local model paths.");
+          }
+          if (!(deps.modelManager as any).getIdentityPubkey?.()) {
+            throw new WalletHttpError(
+              409,
+              "No identity configured: set an nsec to author a local model-path whitelist.",
+            );
+          }
+          const applied = await deps.setLocalModelPaths(
+            models as Record<string, unknown>,
+            { merge: mergeLocal, remove: removed },
+          );
+          const cleared = Object.keys(models).length === 0 && removed.length === 0;
+          const removedOnly = removed.length > 0 && Object.keys(models).length === 0;
+          return {
+            output: {
+              message: cleared
+                ? "Local model paths cleared; the configured author's policy applies again."
+                : removedOnly
+                  ? "Local model path entries removed; the configured author's policy applies again."
+                  : "Local model paths saved.",
+              models: applied,
+              autoModelPath: settings.autoModelPath,
             },
           };
         });
@@ -2851,7 +2960,9 @@ export function createDaemonRequestHandler(deps: {
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        mode: deps.mode,
+        // The SDK has one payment mode since the per-request X-Cashu removal;
+        // `deps.mode` is kept for the daemon's own config compatibility but is
+        // no longer forwarded.
         usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
         sdkStore: deps.store,
         providerManager: deps.providerManager,

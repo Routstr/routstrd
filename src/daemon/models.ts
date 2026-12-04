@@ -9,6 +9,9 @@ import {
   MODEL_PATH_RANKING_BUDGET_MS,
   ProviderManager,
   modelPathPolicyFor,
+  parseModelPathDocument,
+  type ModelPathPolicySource,
+  type ModelPathWhitelist,
   type MintDiscovery,
   type Model,
   type ModelProviderPrice,
@@ -829,12 +832,61 @@ export function createModelService(
     );
   };
 
+  /**
+   * The policy actually in force for one model, plus which tier supplied it.
+   *
+   * `local` means the node's own identity authored it (identity precedence),
+   * `nostr` means it came from the configured advertiser, `none` means there is
+   * no policy at all and requests route on plain provider-price order with no
+   * route pin. That distinction is the difference between "my list did nothing"
+   * and "there is no list yet".
+   */
+  const getModelPathPolicySource = (
+    modelId: string,
+  ): {
+    source: ModelPathPolicySource;
+    policy: ReturnType<typeof modelPathPolicyFor> | undefined;
+  } => ({
+    // The SDK owns tier attribution: the local document, not the effective
+    // policy, is what distinguishes "the advertiser does not curate this model"
+    // from "I turned its curation off".
+    source: modelManager.getModelPathPolicySource(modelId),
+    policy: modelPathPolicyFor(
+      modelId,
+      modelManager.getModelPathWhitelist(),
+      modelManager.getModelIdMappings(),
+    ),
+  });
+
+  // Serialize edits and clears: two overlapping CLI writes must not both read
+  // the same local document and discard each other's changes. The SDK merges
+  // per model, but it does not serialize concurrent callers.
+  let policyWrites = Promise.resolve();
+  const setLocalModelPaths = (
+    models: Record<string, unknown>,
+    options: { merge?: boolean; remove?: readonly string[] } = {},
+  ): Promise<ModelPathWhitelist> => {
+    const write = policyWrites.then(async () => {
+      // Validate before signing: the parser is what rejects a document the
+      // reader would refuse, and the SDK stores the normalized one.
+      const document = parseModelPathDocument(
+        JSON.stringify({ version: 1, models }),
+        modelManager.getModelIdMappings(),
+      );
+      return modelManager.setModelPathWhitelistFromIdentity(document, options);
+    });
+    policyWrites = write.then(() => {}, () => {});
+    return write;
+  };
+
   return {
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
     getModelProviders,
     getModelPaths,
+    getModelPathPolicySource,
+    setLocalModelPaths,
     refreshProvidersAndModels,
   };
 }

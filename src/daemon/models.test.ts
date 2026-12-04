@@ -1054,6 +1054,186 @@ describe("createModelService.getModelPaths", () => {
 });
 
 /**
+ * `/model-paths/policy` answers "which tier supplied this model's list?"
+ *
+ * The two tiers can hold policy for different models at once (identity
+ * precedence is per model key), so the answer must be a lookup in each tier for
+ * the requested model — not "which event was accepted last". Getting this wrong
+ * makes a model that fell back to the advertiser read as `local`.
+ */
+describe("createModelService local model-path policy", () => {
+  const MODEL_ID = "deepseek-v4.1-flash-1017";
+  const OTHER_MODEL_ID = "glm-5.3";
+  const localPolicy = { routes: [{ url: "https://local.example/v1" }] };
+  const nostrPolicy = { routes: [{ url: "https://advertiser.example/v1" }] };
+
+  function makeService(options: {
+    identityPubkey?: string;
+    whitelist?: Record<string, unknown>;
+    local?: Record<string, unknown>;
+    failOnSign?: Error;
+  } = {}) {
+    const writes: Array<{
+      entries: Record<string, unknown>;
+      options: { merge?: boolean; remove?: readonly string[] } | undefined;
+    }> = [];
+    // Mirrors the SDK's tier attribution: the local document decides per key,
+    // an opt-out shadows the advertiser without producing a policy, and
+    // without an identity there is no local tier at all.
+    const localDocument = () => (options.identityPubkey ? options.local ?? {} : {});
+    const entryFor = (document: Record<string, unknown>, id: string) =>
+      Object.hasOwn(document, id) ? document[id] : undefined;
+    const sourceFor = (id: string) => {
+      const local = entryFor(localDocument(), id);
+      if (local) return (local as { unpinned?: boolean }).unpinned === true ? "unpinned" : "local";
+      const advertised = entryFor(options.whitelist ?? {}, id);
+      if (!advertised) return "none";
+      return (advertised as { unpinned?: boolean }).unpinned === true ? "none" : "nostr";
+    };
+    const service = createModelService(
+      {
+        getModelIdMappings: () => ({}),
+        getModelPathWhitelist: () => options.whitelist ?? {},
+        getIdentityPubkey: () => options.identityPubkey,
+        getLocalModelPathWhitelist: () => localDocument(),
+        getLocalModelPathDocument: () => localDocument(),
+        getModelPathPolicySource: (id: string) => sourceFor(id),
+        setModelPathWhitelistFromIdentity: async (
+          entries: Record<string, unknown>,
+          writeOptions?: { merge?: boolean; remove?: readonly string[] },
+        ) => {
+          if (options.failOnSign) throw options.failOnSign;
+          writes.push({ entries, options: writeOptions });
+          return entries;
+        },
+      } as never,
+      {} as never,
+      {} as never,
+    );
+    return { service, writes };
+  }
+
+  it("reports no policy when neither tier covers the model", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      whitelist: { [OTHER_MODEL_ID]: nostrPolicy },
+      local: { [OTHER_MODEL_ID]: localPolicy },
+    });
+
+    expect(service.getModelPathPolicySource(MODEL_ID)).toEqual({
+      source: "none",
+      policy: undefined,
+    });
+  });
+
+  it("attributes a policy to the advertiser when only the configured author has one", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      whitelist: { [MODEL_ID]: nostrPolicy },
+      local: {},
+    });
+
+    expect(service.getModelPathPolicySource(MODEL_ID)).toEqual({
+      source: "nostr",
+      policy: { routes: [{ url: "https://advertiser.example/v1" }] },
+    });
+  });
+
+  it("attributes a policy to the local tier when the identity authored it", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      // The local tier wins per model key, so the effective view carries it too.
+      whitelist: { [MODEL_ID]: localPolicy },
+      local: { [MODEL_ID]: localPolicy },
+    });
+
+    expect(service.getModelPathPolicySource(MODEL_ID)).toEqual({
+      source: "local",
+      policy: { routes: [{ url: "https://local.example/v1" }] },
+    });
+  });
+
+  it("does not call a policy local when the local tier covers a different model", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      whitelist: { [MODEL_ID]: nostrPolicy, [OTHER_MODEL_ID]: localPolicy },
+      local: { [OTHER_MODEL_ID]: localPolicy },
+    });
+
+    expect(service.getModelPathPolicySource(MODEL_ID).source).toBe("nostr");
+    expect(service.getModelPathPolicySource(OTHER_MODEL_ID).source).toBe("local");
+  });
+
+  it("never reports a local tier without an identity", () => {
+    const { service } = makeService({
+      whitelist: { [MODEL_ID]: nostrPolicy },
+      // A stale local document after the nsec is removed must not be credited.
+      local: { [MODEL_ID]: localPolicy },
+    });
+
+    expect(service.getModelPathPolicySource(MODEL_ID).source).toBe("nostr");
+  });
+
+  it("passes a valid local document to the SDK to sign and store", async () => {
+    const { service, writes } = makeService({ identityPubkey: "abc" });
+
+    await service.setLocalModelPaths({ [MODEL_ID]: localPolicy });
+
+    expect(writes).toEqual([{ entries: { [MODEL_ID]: localPolicy }, options: {} }]);
+  });
+
+  it("clears the local tier with an empty document without pretending it is policy", async () => {
+    const { service, writes } = makeService({ identityPubkey: "abc" });
+
+    await service.setLocalModelPaths({});
+
+    // `{}` is "no local document", not "a document that authorizes nothing";
+    // the SDK removes the stored event so the advertiser applies again.
+    expect(writes).toEqual([{ entries: {}, options: {} }]);
+  });
+
+  it("rejects an invalid document before it reaches the signer", async () => {
+    const { service, writes } = makeService({ identityPubkey: "abc" });
+
+    await expect(
+      service.setLocalModelPaths({ [MODEL_ID]: { routes: [] } } as never),
+    ).rejects.toThrow();
+    expect(writes).toEqual([]);
+  });
+
+  it("passes per-model merge and removal through to the SDK", async () => {
+    const { service, writes } = makeService({ identityPubkey: "abc" });
+
+    await service.setLocalModelPaths(
+      { [MODEL_ID]: localPolicy },
+      { merge: true, remove: [OTHER_MODEL_ID] },
+    );
+
+    expect(writes).toEqual([
+      {
+        entries: { [MODEL_ID]: localPolicy },
+        options: { merge: true, remove: [OTHER_MODEL_ID] },
+      },
+    ]);
+  });
+
+  it("reports an opt-out as its own tier, distinct from no policy", () => {
+    const { service } = makeService({
+      identityPubkey: "abc",
+      whitelist: {},
+      local: { [MODEL_ID]: { unpinned: true } },
+    });
+
+    // The opt-out is local state, not a policy with no routes: routing treats
+    // both as unpinned, but only one is an operator decision.
+    expect(service.getModelPathPolicySource(MODEL_ID)).toEqual({
+      source: "unpinned",
+      policy: undefined,
+    });
+  });
+});
+
+/**
  * `GET /models/:id/providers` is the CLI's pricing table, so it must carry the
  * rates the router ranks on *and* say where each cache rate came from: the SDK
  * fills a cache rate the node never announced with the prompt rate, and a
