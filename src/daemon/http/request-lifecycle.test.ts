@@ -650,7 +650,7 @@ describe("one client carries identity and routing (D3)", () => {
       expect(response.status).toBe(200);
       expect(await response.json()).toMatchObject({ output: { results: [{ baseUrl: node, success: true }] } });
       expect(upstreamRequests).toContain("POST /v1/wallet/refund");
-      expect(fetch).toHaveBeenCalledWith(node, "required");
+      expect(fetch).toHaveBeenCalledWith(new URL(node).origin, "required");
     } finally { await closeUpstream(); }
   });
 

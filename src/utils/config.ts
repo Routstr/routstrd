@@ -136,7 +136,7 @@ export const ENCLAVA_MODES = ["off", "auto", "required", "exclude"] as const sat
 /** Validated `enclava` config section; `verifier`/`pins` mirror the SDK trust spec. */
 export interface EnclavaDaemonConfig {
   mode: EnclavaMode;
-  /** Absent when no trust is configured; `required` needs both. */
+  /** Optional override of the verifier bundled with the SDK. */
   verifier?: EnclavaTrustSpec["verifier"];
   pins?: EnclavaTrustSpec["pins"];
 }
@@ -144,13 +144,16 @@ export interface EnclavaDaemonConfig {
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+/** A config edit can remove pins while the daemon still has startup trust. */
+export class MissingEnclavaPinsError extends TypeError {}
+
 /**
  * Validate the `enclava` section. Pure: no file I/O, no hashing; trust shape
  * is delegated to the SDK. Throws a TypeError naming the offending field.
  *
  * Matrix (design §7.2): no key or `{ mode: "off" }` → `off`, no trust. `off`,
- * `auto` and `exclude` may exist with or without trust. `required` without a
- * verifier and at least one pin is invalid at load time: fail closed here
+ * `auto` and `exclude` may exist with or without trust. `required` without
+ * at least one pin is invalid at load time: fail closed here
  * rather than letting a daemon start in a mode it cannot honour. The legacy
  * `enabled` / `teeRequired` keys are rejected rather than ignored, since
  * nothing was released and a silently ignored setting reads as "on".
@@ -178,25 +181,20 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
     throw new TypeError("config.enclava.pins must be an array");
   }
   const hasPins = Array.isArray(pins) && pins.length > 0;
-  const hasVerifier = isRecord(verifier);
-  if (hasPins !== hasVerifier) {
-    throw new TypeError(
-      hasPins
-        ? "config.enclava.verifier requires jsPath, jsSha256, wasmPath and wasmSha256 when pins are configured"
-        : "config.enclava.pins must not be empty when a verifier is configured",
-    );
-  }
   if (!hasPins) {
+    if (verifier !== undefined) {
+      throw new MissingEnclavaPinsError("config.enclava.pins must not be empty when a verifier is configured");
+    }
     if (mode === "required") {
-      throw new TypeError(
-        "config.enclava: mode required needs enclava.verifier and at least one enclava.pins entry, or choose auto/exclude/off",
+      throw new MissingEnclavaPinsError(
+        "config.enclava: mode required needs at least one enclava.pins entry, or choose auto/exclude/off",
       );
     }
     return { mode };
   }
   // The SDK is the authority on origin, coordinate and hash shape.
-  validateEnclavaTrustSpec({ verifier, pins } as EnclavaTrustSpec);
-  return { mode, verifier, pins };
+  validateEnclavaTrustSpec({ verifier, pins });
+  return { mode, ...(verifier && { verifier }), pins };
 }
 
 /**

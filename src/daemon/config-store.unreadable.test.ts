@@ -170,10 +170,10 @@ describe("loadDaemonConfig (F1)", () => {
 });
 
 describe("startup with an unreadable config (subprocess)", () => {
-  test("a wrong trust hash exits 1 before the write-back and leaves config.json byte-identical", async () => {
+  test.each(["policy.json", "verifier.js"])("wrong %s hash refuses startup before config write-back", async (badFile) => {
     const dir = tempDir();
     const file = join(dir, "config.json");
-    // Every artifact exists; only the JS digest is wrong, so the failure is
+    // Every artifact exists; only the selected digest is wrong, so the failure is
     // the hash check and not a missing file.
     writeFileSync(join(dir, "verifier.js"), "not the verifier");
     writeFileSync(join(dir, "verifier.wasm"), "not wasm either");
@@ -184,14 +184,14 @@ describe("startup with an unreadable config (subprocess)", () => {
       port: 8008,
       enclava: {
         mode: "off",
-        verifier: { jsPath: join(dir, "verifier.js"), jsSha256: "0".repeat(64), wasmPath: join(dir, "verifier.wasm"), wasmSha256: digest("verifier.wasm") },
+        ...(badFile === "verifier.js" && { verifier: { jsPath: join(dir, "verifier.js"), jsSha256: "0".repeat(64), wasmPath: join(dir, "verifier.wasm"), wasmSha256: digest("verifier.wasm") } }),
         pins: [{
           origin: "https://provider.example",
           coordinate: `38421:${"ab".repeat(32)}:3`,
           releasePubkey: "cd".repeat(32),
           imageRepository: "ghcr.io/routstr/core",
           policyPath: join(dir, "policy.json"),
-          policySha256: digest("policy.json"),
+          policySha256: badFile === "policy.json" ? "0".repeat(64) : digest("policy.json"),
         }],
       },
     }, null, 2);
@@ -204,7 +204,7 @@ describe("startup with an unreadable config (subprocess)", () => {
     expect(exitCode).toBe(1);
     expect(stderr).toContain("Failed to start Routstr daemon");
     expect(stderr).toContain("SHA-256 mismatch");
-    expect(stderr).toContain("verifier.js");
+    expect(stderr).toContain(badFile);
     // The write-back of port/host/provider runs after trust loading; a hash
     // failure must never reach it.
     expect(readFileSync(file, "utf-8")).toBe(config);

@@ -123,7 +123,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // guarantee the loader gives for an unparseable file. This needs only the
   // already-validated section, no adapters, and runs under `off` too so a
   // later `providers tee required` needs no restart.
-  const enclavaTrust = config.enclava?.verifier && config.enclava.pins?.length
+  const enclavaTrust = config.enclava?.pins?.length
     ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
     : undefined;
   startupProgress(
