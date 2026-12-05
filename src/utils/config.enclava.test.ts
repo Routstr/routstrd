@@ -101,16 +101,34 @@ describe("validateEnclavaConfig", () => {
     }
   });
 
-  test("a pin is identity-only: no policy file is read and legacy policy fields are dropped", async () => {
+  test("an identity-only pin loads with no policy or verifier file", async () => {
     // The expected image policy is authenticated inside the signed kind-8428
-    // release, so a stored pin carries no path or hash to keep in step.
-    const edited = { mode: "off", pins: [{ ...PIN, policyPath: "/gone/policy.json", policySha256: "ef".repeat(32) }] };
-    const loaded = validateEnclavaConfig(edited);
+    // release, so a valid pin carries no path or hash to keep in step.
+    const loaded = validateEnclavaConfig({ mode: "off", pins: [PIN] });
     expect(loaded.pins).toEqual([PIN]);
-    // Startup still resolves trust with the bundled verifier and no files.
     const [pin] = await loadEnclavaTrust({ pins: loaded.pins! });
     expect(pin).toMatchObject({ origin: PIN.origin, coordinate: PIN.coordinate });
     expect(typeof pin?.appraiser).toBe("function");
     expect(pin).not.toHaveProperty("policyPath");
+  });
+
+  test.each(["policyPath", "policySha256"] as const)(
+    "rejects the retired pin field %s by name instead of silently changing the trust root",
+    (legacy) => {
+      // Dropping the field would read as "my approved policy is in use" while
+      // the release signer decides instead, so the migration has to be explicit.
+      const raw = { mode: "off", pins: [{ ...PIN, [legacy]: "ef".repeat(32) }] };
+      expect(() => validateEnclavaConfig(raw)).toThrow(
+        new RegExp(`enclava\\.pins\\[0\\]\\.${legacy} is no longer supported.*signed 8428 release`),
+      );
+      // The whole section is refused, for `required` as well as trustless modes.
+      expect(() => validateEnclavaConfig({ ...raw, mode: "required" })).toThrow(legacy);
+    },
+  );
+
+  test("a retired pin field is refused in any position of the list", () => {
+    const other = { ...PIN, origin: "https://second.example" };
+    const raw = { mode: "off", pins: [other, { ...PIN, policyPath: "/gone/policy.json" }] };
+    expect(() => validateEnclavaConfig(raw)).toThrow(/pins\[1\]\.policyPath/);
   });
 });

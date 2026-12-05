@@ -19,6 +19,8 @@
     "dist/index.js",
     "dist/sessions-worker.ts",
     "dist/daemon/index.js",
+    "dist/ENCLAVA-VERIFIER-THIRD-PARTY-NOTICES.txt",
+    "dist/ENCLAVA-VERIFIER-LICENSE",
     "patches",
     "src",
     "!src/**/*.test.ts",
@@ -34,7 +36,7 @@
     "lint": "tsc --noEmit",
     "test": "bun test",
     "smoke": "scripts/smoke/chat-completions.sh",
-    "build": "bun build src/tui/usage/sessions-worker.ts --target=bun --outfile=dist/sessions-worker.ts && bun build src/index.ts --target=bun --outfile=dist/index.js --external better-sqlite3 && bun build src/daemon/index.ts --target=bun --outfile=dist/daemon/index.js --external better-sqlite3",
+    "build": "bun build src/tui/usage/sessions-worker.ts --target=bun --outfile=dist/sessions-worker.ts && bun build src/index.ts --target=bun --outfile=dist/index.js --external better-sqlite3 && bun build src/daemon/index.ts --target=bun --outfile=dist/daemon/index.js --external better-sqlite3 && bun scripts/copy-enclava-notices.ts",
     "build:binary": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/index.ts src/tui/usage/sessions-worker.ts --outfile=dist/routstrd",
     "prepublishOnly": "bun run build"
   },

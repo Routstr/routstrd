@@ -338,6 +338,13 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       ...(enclavaTrust
         ? {
             enclavaPins: enclavaTrust,
+            // What this process actually loaded. The mode switch compares it
+            // with config.json so `required` cannot be saved for a trust set
+            // the running transport never built.
+            enclavaTrustSpec: {
+              pins: config.enclava!.pins!,
+              ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
+            },
             enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
           }
         : {}),

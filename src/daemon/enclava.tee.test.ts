@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { switchTeeMode, teeSurface, type TeeSwitchDeps } from "./enclava";
+import { EnclavaTrustChangedError, normalizeEnclavaTrust, sameEnclavaTrust, switchTeeMode, teeSurface, type TeeSwitchDeps } from "./enclava";
 
 /**
  * The mode switch is the one place a settings change could leave the daemon
@@ -159,5 +159,45 @@ describe("teeSurface", () => {
     expect(teeSurface("auto", pinned, all)).toEqual({ mode: "auto", pinned, eligible: all });
     expect(teeSurface("required", pinned, all)).toEqual({ mode: "required", pinned, eligible: ["https://a.example"] });
     expect(teeSurface("exclude", pinned, all)).toEqual({ mode: "exclude", pinned, eligible: ["https://b.example"] });
+  });
+});
+
+describe("trust drift between config.json and the running daemon", () => {
+  const identity = {
+    origin: "https://a.example",
+    coordinate: `38421:${"aa".repeat(32)}:1`,
+    releasePubkey: "bb".repeat(32),
+    imageRepository: "ghcr.io/routstr/core",
+  };
+  const verifier = { jsPath: "/v/verifier.js", jsSha256: "A".repeat(64), wasmPath: "/v/verifier.wasm", wasmSha256: "B".repeat(64) };
+
+  test("equivalent specs compare equal, including canonical origins, order and hash case", () => {
+    expect(sameEnclavaTrust({ pins: [identity] }, { pins: [{ ...identity, origin: "https://a.example/" }] })).toBe(true);
+    const second = { ...identity, origin: "https://b.example", coordinate: `38421:${"cc".repeat(32)}:2` };
+    expect(normalizeEnclavaTrust({ pins: [identity, second] })).toBe(normalizeEnclavaTrust({ pins: [second, identity] }));
+    expect(sameEnclavaTrust({ pins: [identity], verifier }, { pins: [identity], verifier: { ...verifier, jsSha256: verifier.jsSha256.toLowerCase(), wasmSha256: verifier.wasmSha256.toLowerCase() } })).toBe(true);
+    expect(sameEnclavaTrust(undefined, { pins: [] })).toBe(true);
+  });
+
+  test("a changed origin, signer, coordinate or repository is a mismatch", () => {
+    for (const changed of [
+      { origin: "https://other.example" },
+      { releasePubkey: "dd".repeat(32) },
+      { coordinate: `38421:${"ee".repeat(32)}:1` },
+      { imageRepository: "ghcr.io/other/core" },
+    ]) {
+      expect(sameEnclavaTrust({ pins: [identity] }, { pins: [{ ...identity, ...changed }] })).toBe(false);
+    }
+  });
+
+  test("adding, removing or changing the verifier override is a mismatch", () => {
+    expect(sameEnclavaTrust({ pins: [identity] }, { pins: [identity], verifier })).toBe(false);
+    expect(sameEnclavaTrust({ pins: [identity], verifier }, { pins: [identity] })).toBe(false);
+    expect(sameEnclavaTrust({ pins: [identity], verifier }, { pins: [identity], verifier: { ...verifier, jsPath: "/v/other.js" } })).toBe(false);
+  });
+
+  test("the refusal names the action and changes nothing", () => {
+    expect(new EnclavaTrustChangedError().message).toContain("Restart the daemon");
+    expect(new EnclavaTrustChangedError().message).toContain("nothing was changed");
   });
 });

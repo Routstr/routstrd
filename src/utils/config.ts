@@ -182,6 +182,24 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
   if (pins !== undefined && !Array.isArray(pins)) {
     throw new TypeError("config.enclava.pins must be an array");
   }
+  // One-time migration: the expected image policy moved into the provider's
+  // signed kind-8428 release. Leaving a stale path/hash in the file would read
+  // as "my approved policy is in use" while the release signer decides instead,
+  // so refuse it by name rather than dropping it silently.
+  if (Array.isArray(pins)) {
+    pins.forEach((pin, index) => {
+      if (!isRecord(pin)) throw new TypeError(`config.enclava.pins[${index}] must be an object`);
+      for (const legacy of ["policyPath", "policySha256"]) {
+        if (legacy in pin) {
+          throw new TypeError(
+            `config.enclava.pins[${index}].${legacy} is no longer supported; the image policy now comes ` +
+              "from the provider's signed 8428 release. Remove policyPath and policySha256 from every pin " +
+              "(origin, coordinate, releasePubkey and imageRepository stay)",
+          );
+        }
+      }
+    });
+  }
   const hasPins = Array.isArray(pins) && pins.length > 0;
   if (!hasPins) {
     if (verifier !== undefined) {

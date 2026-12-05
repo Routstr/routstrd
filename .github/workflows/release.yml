@@ -134,12 +134,18 @@ jobs:
               test "$(/build/routstrd --version)" = "$EXPECTED"
               /build/routstrd --help >/dev/null
             '
+      # The binary embeds @routstr/sdk's pinned Enclava verifier, so its MIT
+      # license and third-party notices must travel with every archive. The
+      # script reads one source of truth (the SDK package) and fails the build
+      # when the installed SDK does not bundle the verifier.
+      - name: Copy bundled verifier notices
+        run: bun scripts/copy-enclava-notices.ts build
       - name: Package executable
         run: |
           package_version="$(bun -p "require('./package.json').version")"
           tar -C build -czf \
             "routstrd-v${package_version}-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.suffix }}.tar.gz" \
-            routstrd
+            routstrd ENCLAVA-VERIFIER-LICENSE ENCLAVA-VERIFIER-THIRD-PARTY-NOTICES.txt
       - uses: actions/upload-artifact@v4
         with:
           name: routstrd-${{ matrix.platform }}-${{ matrix.arch }}${{ matrix.suffix }}

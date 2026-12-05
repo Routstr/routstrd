@@ -328,6 +328,41 @@ it("loads pins with the bundled verifier even in off, but cannot persist require
   });
 }, 15_000);
 
+it("refuses required when config.json names trust this daemon did not load", async () => {
+  await withRestartDaemon(async ({ dir, file, url, start }) => {
+    const base = JSON.parse(await readFile(file, "utf8"));
+    const { origin, coordinate, releasePubkey, imageRepository } = PIN_A;
+    const pin = { origin, coordinate, releasePubkey, imageRepository };
+    await writeFile(file, JSON.stringify({ ...base, enclava: { mode: "off", pins: [pin] } }));
+    expect(await start()).toMatchObject({ mode: "off", pinned: [origin] });
+
+    // Each edit is valid on its own, so only the startup comparison can catch
+    // it. --force must not bypass the check: it governs identity evidence, not
+    // whether this process built a transport for the trust being persisted.
+    for (const enclava of [
+      { mode: "off", pins: [{ ...pin, releasePubkey: "bb".repeat(32) }] },
+      { mode: "off", pins: [{ ...pin, origin: "https://changed.example" }] },
+      {
+        mode: "off",
+        pins: [pin],
+        verifier: { jsPath: join(dir, "v.js"), jsSha256: "a".repeat(64), wasmPath: join(dir, "v.wasm"), wasmSha256: "b".repeat(64) },
+      },
+    ]) {
+      const edited = JSON.stringify({ ...base, enclava });
+      await writeFile(file, edited);
+      const refused = await fetch(url, {
+        method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"required","force":true}',
+      });
+      expect(refused.status).toBe(409);
+      const body = (await refused.json()) as { error: string };
+      expect(body).toMatchObject({ error_type: "tee_requires_restart" });
+      expect(body.error).toContain("Restart the daemon");
+      expect(await readFile(file, "utf8")).toBe(edited);
+      expect(await (await fetch(url)).json()).toMatchObject({ output: { mode: "off", pinned: [origin] } });
+    }
+  });
+}, 20_000);
+
 it("persists a trustless mode through an actual daemon restart", async () => {
   await withRestartDaemon(async ({ file, url, start }) => {
     expect((await start()).mode).toBe("off");

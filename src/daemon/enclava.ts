@@ -83,6 +83,71 @@ export function teeSurface(
   return { mode, pinned, eligible: [...new Set(eligible)] };
 }
 
+/**
+ * The trust a running daemon actually loaded: identity-only pins plus the
+ * optional verifier override. Switching to `required` must not vouch for a
+ * trust set the process never loaded, so this is compared with config.json.
+ */
+export interface EnclavaLoadedTrust {
+  pins: readonly {
+    origin: string;
+    coordinate: string;
+    releasePubkey: string;
+    imageRepository: string;
+    ttlMs?: number;
+  }[];
+  verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
+}
+
+/** config.json holds different Enclava trust than this process loaded. */
+export class EnclavaTrustChangedError extends Error {
+  constructor() {
+    super(
+      "Enclava trust in config.json differs from the trust this daemon loaded at startup. " +
+        "Restart the daemon to apply the new Enclava trust, then switch to required; nothing was changed.",
+    );
+    this.name = "EnclavaTrustChangedError";
+  }
+}
+
+const canonicalOrigin = (origin: string): string => {
+  try {
+    return new URL(origin).origin;
+  } catch {
+    return origin;
+  }
+};
+
+/**
+ * Stable text for one trust set: canonical origins, pins sorted by origin, and
+ * lowercase verifier hashes. Paths are compared verbatim -- resolving them here
+ * would make the answer depend on the daemon's working directory.
+ */
+export function normalizeEnclavaTrust(spec: EnclavaLoadedTrust | undefined): string {
+  const pins = (spec?.pins ?? [])
+    .map((pin) =>
+      JSON.stringify({
+        origin: canonicalOrigin(pin.origin),
+        coordinate: pin.coordinate,
+        releasePubkey: pin.releasePubkey,
+        imageRepository: pin.imageRepository,
+        ...(pin.ttlMs === undefined ? {} : { ttlMs: pin.ttlMs }),
+      }),
+    )
+    .sort();
+  const verifier = spec?.verifier && {
+    jsPath: spec.verifier.jsPath,
+    jsSha256: spec.verifier.jsSha256.toLowerCase(),
+    wasmPath: spec.verifier.wasmPath,
+    wasmSha256: spec.verifier.wasmSha256.toLowerCase(),
+  };
+  return JSON.stringify({ pins, verifier: verifier ?? null });
+}
+
+export function sameEnclavaTrust(a: EnclavaLoadedTrust | undefined, b: EnclavaLoadedTrust | undefined): boolean {
+  return normalizeEnclavaTrust(a) === normalizeEnclavaTrust(b);
+}
+
 export type TeeMode = "off" | "auto" | "required" | "exclude";
 export const TEE_MODES: readonly TeeMode[] = ["off", "auto", "required", "exclude"];
 

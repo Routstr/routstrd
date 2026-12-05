@@ -247,7 +247,19 @@ Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
 `wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon loads the
 pins and checks any override files against their hashes before saving config.
-Restart after changing trust material; switching modes does not reload it.
+Restart after changing trust material; switching modes does not reload it. A
+switch to `required` refuses with `409` (`tee_requires_restart`) when
+`config.json` no longer matches the trust this process loaded, and when the
+file has no pins at all (`tee_requires_trust`).
+
+`policyPath` and `policySha256` are gone: a pin is an identity, not a policy
+copy. The daemon refuses a pin that still carries either field so the migration
+is explicit rather than a silent change of what "approved" means.
+
+The daemon's npm package and its standalone release archives embed the SDK's
+Enclava verifier, so they ship its MIT license and third-party notices as
+`ENCLAVA-VERIFIER-LICENSE` and `ENCLAVA-VERIFIER-THIRD-PARTY-NOTICES.txt`, both
+copied from the installed `@routstr/sdk` by `scripts/copy-enclava-notices.ts`.
 
 ### Offline Cashu sends
 
