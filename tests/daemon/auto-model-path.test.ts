@@ -3,6 +3,11 @@ import { spawnSync } from "child_process";
 import { mkdtempSync, rmSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
+import {
+  CONFIG_VERSION,
+  DEFAULT_CONFIG,
+  migrateLegacyConfig,
+} from "../../src/utils/config";
 
 // The scenario mutates process.env.ROUTSTRD_DIR before the config module is
 // loaded, so it runs in an isolated bun subprocess (same approach as
@@ -25,6 +30,25 @@ function runScenario(name: string): { code: number; out: string } {
   rmSync(dir, { recursive: true, force: true });
   return { code: res.status ?? res.exitCode ?? -1, out };
 }
+
+describe("autoModelPath default and legacy configs", () => {
+  test("the shipped default is enabled", () => {
+    expect(DEFAULT_CONFIG.autoModelPath).toBe(true);
+  });
+
+  test("an unversioned false was the old default, so it migrates to the new one", () => {
+    // Off used to be the default, and the daemon rewrote config.json from the
+    // merged defaults, so a stored `false` carries no operator intent.
+    expect(migrateLegacyConfig({ autoModelPath: false })).toEqual({
+      configVersion: CONFIG_VERSION,
+    });
+  });
+
+  test("an opt-out written to a versioned file survives", () => {
+    const optOut = { configVersion: CONFIG_VERSION, autoModelPath: false };
+    expect(migrateLegacyConfig(optOut)).toEqual(optOut);
+  });
+});
 
 describe("auto model path settings endpoint", () => {
   test("persists the toggle and applies it to the next routed request", () => {

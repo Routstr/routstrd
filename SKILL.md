@@ -161,9 +161,9 @@ routstrd models -m deepseek-v4.1-flash -p --refresh          # live, ignores the
 ### `routstrd models auto-model-path [on|off|toggle]`
 
 Show or change `autoModelPath` (SDK automatic model-path selection for
-`deepseek-v4.1-flash`). With no argument it prints the setting currently in
-effect. When no daemon is running it prints the value from `config.json` and says
-so instead of starting one.
+`deepseek-v4.1-flash`, enabled by default). With no argument it prints the
+setting currently in effect. When no daemon is running it prints the value from
+`config.json` and says so instead of starting one.
 
 | Argument | Description |
 |----------|-------------|
@@ -849,7 +849,8 @@ Messages API (`POST /v1/messages`) and the OpenAI Responses API
 
 ### `GET`/`POST /settings/auto-model-path`
 
-Persist the SDK automatic model-path setting (`autoModelPath`).
+Persist the SDK automatic model-path setting (`autoModelPath`, enabled by
+default).
 
 ```json
 { "enabled": true }
@@ -884,7 +885,7 @@ Config file: `~/.routstrd/config.json`
 | `host` | string | `"127.0.0.1"` | Bind address |
 | `provider` | string\|null | null | Pinned provider URL; all requests go only to this node (no cross-provider failover) |
 | `mode` | string | `"apikeys"` | Client mode (`apikeys` or `xcashu`) |
-| `autoModelPath` | boolean | false | SDK automatic model-path selection for `deepseek-v4.1-flash`; toggled with `routstrd models auto-model-path`, applied to the next routed request |
+| `autoModelPath` | boolean | true | SDK automatic model-path selection for `deepseek-v4.1-flash`; toggled with `routstrd models auto-model-path`, applied to the next routed request |
 | `maxTokens` | number | 64000 | Completion budget applied when a client sets no output-token limit |
 | `daemonUrl` | string | — | Remote daemon URL (set by `routstrd remote`) |
 | `authUrl` | string | — | Auth proxy URL for management commands |

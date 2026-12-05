@@ -74,12 +74,18 @@ export interface RoutstrdConfig {
   provider: string | null;
   mode?: ClientMode;
   /**
-   * Opt into SDK automatic model-path selection for DeepSeek V4.1 Flash.
-   * Disabled by default. Change it through `routstrd models auto-model-path`
+   * SDK automatic model-path selection for DeepSeek V4.1 Flash.
+   * Enabled by default. Change it through `routstrd models auto-model-path`
    * (`POST /settings/auto-model-path`): the daemon applies it to the next
    * routed request. A hand-edited file needs a daemon restart.
    */
   autoModelPath?: boolean;
+  /**
+   * Schema version of config.json, written by the daemon on every save.
+   * Absent in files last written before versioning existed, which is what the
+   * one-time migrations in `migrateLegacyConfig` key on.
+   */
+  configVersion?: number;
   /** Raw upstream request/response logging. Disabled by default because logs can contain sensitive prompts, outputs, and auth/payment headers. */
   requestResponseLogging?: {
     /** Enable raw request/response file logging. */
@@ -221,12 +227,45 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
  */
 export const DEFAULT_MAX_REQUEST_BYTES = 20 * 1024 * 1024;
 
+/**
+ * Version of the config.json schema this build writes.
+ *
+ * Bump it when a default changes in a way that has to reach existing installs:
+ * the daemon's startup rewrite materialises every default into the file, so a
+ * stored value cannot be told apart from a chosen one without this marker.
+ */
+export const CONFIG_VERSION = 1;
+
+/**
+ * Migrate a config file parsed from disk to the current schema, once.
+ *
+ * The startup rewrite saves the merged config, so an older default is on disk
+ * as if the operator had picked it. A file without `configVersion` predates
+ * versioning, and a `false` in it cannot be intent: automatic model-path
+ * selection used to default to off, so the value carries no information a
+ * choice would carry. Dropping it lets the new default apply. A file that
+ * carries a version keeps whatever it says, including an explicit opt-out
+ * written after the upgrade.
+ *
+ * Pure so both the daemon and the CLI can apply it before merging defaults.
+ */
+export function migrateLegacyConfig(
+  parsed: Record<string, unknown>,
+): Record<string, unknown> {
+  if (typeof parsed.configVersion === "number") return parsed;
+  const migrated = { ...parsed };
+  if (migrated.autoModelPath === false) delete migrated.autoModelPath;
+  migrated.configVersion = CONFIG_VERSION;
+  return migrated;
+}
+
 export const DEFAULT_CONFIG: RoutstrdConfig = {
   port: 8008,
   host: "127.0.0.1",
   provider: null,
   mode: "apikeys",
-  autoModelPath: false,
+  autoModelPath: true,
+  configVersion: CONFIG_VERSION,
   updateCheck: true,
   maxTokens: 64000,
   maxRequestBytes: DEFAULT_MAX_REQUEST_BYTES,
