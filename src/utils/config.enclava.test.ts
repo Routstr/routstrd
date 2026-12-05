@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { EnclavaMode, EnclavaTrustSpec } from "@routstr/sdk/bun";
-import { validateEnclavaTrustSpec } from "@routstr/sdk/bun";
+import { loadEnclavaTrust, validateEnclavaTrustSpec } from "@routstr/sdk/bun";
 import { DEFAULT_CONFIG, ENCLAVA_MODES, validateEnclavaConfig } from "./config";
 
 /**
@@ -16,8 +16,6 @@ const PIN = {
   coordinate: `38421:${"ab".repeat(32)}:3`,
   releasePubkey: "cd".repeat(32),
   imageRepository: "ghcr.io/routstr/core",
-  policyPath: "/v/policies/provider.json",
-  policySha256: "ef".repeat(32),
 };
 const TRUST = { verifier: VERIFIER, pins: [PIN] };
 
@@ -101,5 +99,18 @@ describe("validateEnclavaConfig", () => {
     for (const raw of ["required", 1, [], true]) {
       expect(() => validateEnclavaConfig(raw)).toThrow(/enclava must be an object/);
     }
+  });
+
+  test("a pin is identity-only: no policy file is read and legacy policy fields are dropped", async () => {
+    // The expected image policy is authenticated inside the signed kind-8428
+    // release, so a stored pin carries no path or hash to keep in step.
+    const edited = { mode: "off", pins: [{ ...PIN, policyPath: "/gone/policy.json", policySha256: "ef".repeat(32) }] };
+    const loaded = validateEnclavaConfig(edited);
+    expect(loaded.pins).toEqual([PIN]);
+    // Startup still resolves trust with the bundled verifier and no files.
+    const [pin] = await loadEnclavaTrust({ pins: loaded.pins! });
+    expect(pin).toMatchObject({ origin: PIN.origin, coordinate: PIN.coordinate });
+    expect(typeof pin?.appraiser).toBe("function");
+    expect(pin).not.toHaveProperty("policyPath");
   });
 });

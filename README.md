@@ -234,15 +234,19 @@ started with. Mode governs routing, not payments or spending limits. For example
 a refund of an existing balance at an unpinned provider can still go out over an
 unattested connection in `required` mode.
 
-Configure `enclava.pins` in `~/.routstrd/config.json` with the origins you approve.
-Each pin needs `origin`, `coordinate`, `releasePubkey`, `imageRepository`,
-`policyPath`, and `policySha256`. Use a policy file and hash you have approved;
-provider advertisements do not establish trust.
+Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
+approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
+`imageRepository` — no policy file to maintain. The expected image policy
+(measurements, TCB, deployment identity and required checks) is authenticated
+inside the provider's signed kind-8428 release, which the SDK verifies against
+the pinned signer before any appraisal; the SDK refuses a release whose policy
+drops a baseline check, weakens TLS channel binding, or names a different
+image digest. Provider advertisements do not establish trust.
 
 Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
-`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon checks the
-pinned policy and any override files against their hashes before saving config.
+`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon loads the
+pins and checks any override files against their hashes before saving config.
 Restart after changing trust material; switching modes does not reload it.
 
 ### Offline Cashu sends

@@ -51,7 +51,6 @@ function makeRes() {
 const PIN_A: EnclavaProviderPin = {
   origin: "https://a.example", coordinate: `38421:${"aa".repeat(32)}:1`,
   releasePubkey: "aa".repeat(32), imageRepository: "ghcr.io/routstr/core",
-  policy: JSON.stringify({ target: { image_digests: [`sha256:${"aa".repeat(32)}`] } }),
   appraiser: async () => { throw new Error("an admin switch must not appraise"); },
 };
 
@@ -306,12 +305,10 @@ async function withRestartDaemon(run: (ctx: {
 it("loads pins with the bundled verifier even in off, but cannot persist required after pins are removed", async () => {
   await withRestartDaemon(async ({ dir, file, url, start }) => {
     const config = JSON.parse(await readFile(file, "utf8"));
-    const policyPath = join(dir, "policy.json");
     const { origin, coordinate, releasePubkey, imageRepository } = PIN_A;
-    const policy = await readFile(join(import.meta.dir, "../../../tests/fixtures/enclava-policy.json"));
-    const pin = { origin, coordinate, releasePubkey, imageRepository, policyPath,
-      policySha256: new Bun.CryptoHasher("sha256").update(policy).digest("hex") };
-    await writeFile(policyPath, policy);
+    // Identity only: the release's signed policy is checked at request time,
+    // so a pins-only config needs no local policy or verifier file.
+    const pin = { origin, coordinate, releasePubkey, imageRepository };
     await writeFile(file, JSON.stringify({ ...config, enclava: { mode: "off", pins: [pin] } }));
     expect(await start()).toMatchObject({ mode: "off", pinned: [origin] });
     expect(JSON.parse(await readFile(file, "utf8")).enclava).toEqual({ mode: "off", pins: [pin] });

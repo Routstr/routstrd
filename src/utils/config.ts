@@ -123,10 +123,12 @@ export interface RoutstrdConfig {
   /** Automatic update checks, startup prompts and notices. Defaults to true. */
   updateCheck?: boolean;
   /**
-   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode` selects which origins may serve
-   * inference, wallet and refund traffic; `verifier` and `pins` are host-owned
-   * trust material validated by the SDK (`validateEnclavaTrustSpec`), never by
-   * provider metadata. Defaults to `off` with no pins.
+   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode`
+   * selects which origins may serve inference, wallet and refund traffic.
+   * `pins` are identities only: the expected image policy is authenticated
+   * inside each provider's signed kind-8428 release, never read from a local
+   * file or taken from provider metadata. `verifier` optionally overrides the
+   * verifier bundled with the SDK. Defaults to `off` with no pins.
    */
   enclava?: EnclavaDaemonConfig;
 }
@@ -192,9 +194,11 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
     }
     return { mode };
   }
-  // The SDK is the authority on origin, coordinate and hash shape.
-  validateEnclavaTrustSpec({ verifier, pins });
-  return { mode, ...(verifier && { verifier }), pins };
+  // The SDK is the authority on origin, coordinate and verifier shape. Store
+  // what it validated: a pin is identity-only, so any legacy policy path or
+  // hash left in an edited file is dropped rather than carried forward.
+  const validated = validateEnclavaTrustSpec({ ...(verifier ? { verifier } : {}), pins });
+  return { mode, ...(validated.verifier && { verifier: validated.verifier }), pins: validated.pins };
 }
 
 /**
