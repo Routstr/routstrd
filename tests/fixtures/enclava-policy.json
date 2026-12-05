@@ -1,0 +1,34 @@
+{
+  "schema_version": "enclava-trust-policy-v1",
+  "transport": {
+    "require_tls_channel_spki": true
+  },
+  "target": {
+    "image_digests": [
+      "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  "required_checks": [
+    "binding.challenge_nonce",
+    "binding.target_origin",
+    "binding.tls_leaf_certificate",
+    "binding.report_data",
+    "amd.certificate_chain",
+    "amd.report_signature",
+    "amd.vcek_binding",
+    "amd.revocation.freshness",
+    "amd.measurement",
+    "amd.tcb",
+    "amd.guest_policy",
+    "artifacts.signatures",
+    "artifacts.relationships",
+    "artifacts.descriptor_measurement",
+    "supply_chain.image_policy",
+    "supply_chain.portable_integrity",
+    "supply_chain.signatures",
+    "platform.runtime_class",
+    "platform.sidecars",
+    "platform.release",
+    "deployment.identity"
+  ]
+}

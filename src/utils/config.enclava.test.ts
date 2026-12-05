@@ -44,9 +44,8 @@ describe("validateEnclavaConfig", () => {
   });
 
   test("§7.2: required without trust is invalid, naming what is missing", () => {
-    expect(() => validateEnclavaConfig({ mode: "required" })).toThrow(/required needs enclava\.verifier and at least one enclava\.pins/);
-    // A verifier with zero pins trips the both-or-neither rule first; either
-    // way the message names enclava.pins.
+    expect(() => validateEnclavaConfig({ mode: "required" })).toThrow(/required needs at least one enclava\.pins/);
+    expect(() => validateEnclavaConfig({ mode: "required", pins: [] })).toThrow(/enclava\.pins/);
     expect(() => validateEnclavaConfig({ mode: "required", verifier: VERIFIER, pins: [] })).toThrow(/enclava\.pins/);
   });
 
@@ -56,8 +55,11 @@ describe("validateEnclavaConfig", () => {
     expect(validateEnclavaConfig({ mode, ...TRUST })).toEqual({ mode, ...TRUST });
   });
 
-  test("§7.2: one of verifier/pins without the other is invalid", () => {
-    expect(() => validateEnclavaConfig({ mode: "auto", pins: [PIN] })).toThrow(/enclava\.verifier/);
+  test("pins default to the bundled verifier; an override must be complete and have pins", () => {
+    for (const mode of ENCLAVA_MODES) {
+      expect(validateEnclavaConfig({ mode, pins: [PIN] })).toEqual({ mode, pins: [PIN] });
+    }
+    expect(() => validateEnclavaConfig({ mode: "off", pins: [PIN], verifier: { jsPath: VERIFIER.jsPath } })).toThrow(/SHA-256/);
     expect(() => validateEnclavaConfig({ mode: "exclude", verifier: VERIFIER })).toThrow(/enclava\.pins/);
   });
 

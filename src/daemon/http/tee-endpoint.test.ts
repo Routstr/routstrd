@@ -266,7 +266,10 @@ describe("the tee surface is additive", () => {
 });
 
 
-it("persists a trustless mode through an actual daemon restart", async () => {
+async function withRestartDaemon(run: (ctx: {
+  dir: string; file: string; url: string;
+  start: () => Promise<{ mode: string; pinned: string[] }>;
+}) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "routstrd-tee-restart-"));
   const file = join(dir, "config.json");
   const reservation = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
@@ -280,7 +283,7 @@ it("persists a trustless mode through an actual daemon restart", async () => {
     for (let i = 0; i < 100; i++) {
       if (proc.exitCode !== null) throw new Error(await new Response(proc.stderr).text());
       const res = await fetch(url, { signal: AbortSignal.timeout(250) }).catch(() => undefined);
-      if (res?.ok) return (await res.json() as { output: { mode: string } }).output.mode;
+      if (res?.ok) return (await res.json() as { output: { mode: string; pinned: string[] } }).output;
       await Bun.sleep(20);
     }
     throw new Error("daemon did not start");
@@ -288,28 +291,61 @@ it("persists a trustless mode through an actual daemon restart", async () => {
   const stop = async (proc: ReturnType<typeof launch>) => { proc.kill(); await proc.exited; };
   let proc: ReturnType<typeof launch> | undefined;
   try {
-    await writeFile(file, JSON.stringify({ port, host: "127.0.0.1", updateCheck: false, autoRefresh: { enabled: false } }));
-    proc = launch();
-    expect(await running(proc)).toBe("off");
+    await writeFile(file, JSON.stringify({ port, host: "127.0.0.1", relays: ["ws://127.0.0.1:1"], updateCheck: false, autoRefresh: { enabled: false } }));
+    await run({ dir, file, url, start: async () => {
+      if (proc) await stop(proc);
+      proc = launch();
+      return running(proc);
+    } });
+  } finally {
+    if (proc && proc.exitCode === null) await stop(proc);
+    await rm(dir, { recursive: true, force: true });
+  }
+}
+
+it("loads pins with the bundled verifier even in off, but cannot persist required after pins are removed", async () => {
+  await withRestartDaemon(async ({ dir, file, url, start }) => {
+    const config = JSON.parse(await readFile(file, "utf8"));
+    const policyPath = join(dir, "policy.json");
+    const { origin, coordinate, releasePubkey, imageRepository } = PIN_A;
+    const policy = await readFile(join(import.meta.dir, "../../../tests/fixtures/enclava-policy.json"));
+    const pin = { origin, coordinate, releasePubkey, imageRepository, policyPath,
+      policySha256: new Bun.CryptoHasher("sha256").update(policy).digest("hex") };
+    await writeFile(policyPath, policy);
+    await writeFile(file, JSON.stringify({ ...config, enclava: { mode: "off", pins: [pin] } }));
+    expect(await start()).toMatchObject({ mode: "off", pinned: [origin] });
+    expect(JSON.parse(await readFile(file, "utf8")).enclava).toEqual({ mode: "off", pins: [pin] });
+    // Removing only pins may leave a custom override behind, which makes the
+    // edited section itself invalid. Neither edit may be overwritten.
+    for (const enclava of [{ mode: "off" }, { mode: "off", verifier: {} }]) {
+      const edited = JSON.stringify({ ...config, enclava });
+      await writeFile(file, edited);
+      const refused = await fetch(url, {
+        method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"required","force":true}',
+      });
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ error_type: "tee_requires_trust" });
+      expect(await readFile(file, "utf8")).toBe(edited);
+      expect(await (await fetch(url)).json()).toMatchObject({ output: { mode: "off", pinned: [origin] } });
+    }
+  });
+}, 15_000);
+
+it("persists a trustless mode through an actual daemon restart", async () => {
+  await withRestartDaemon(async ({ file, url, start }) => {
+    expect((await start()).mode).toBe("off");
     const switched = await fetch(url, {
       method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"exclude"}',
     });
     expect(switched.status).toBe(200);
     expect(await switched.json()).toMatchObject({ output: { mode: "exclude", warning: "no pins configured; nothing to exclude" } });
     expect(JSON.parse(await readFile(file, "utf8")).enclava.mode).toBe("exclude");
-    await stop(proc);
-    proc = launch();
-    expect(await running(proc)).toBe("exclude");
+    expect((await start()).mode).toBe("exclude");
     const auto = await fetch(url, {
       method: "POST", headers: { "content-type": "application/json" }, body: '{"mode":"auto"}',
     });
     expect(auto.status).toBe(200);
     expect(await auto.json()).toMatchObject({ output: { mode: "auto", warning: "no pins configured; attestation is inactive" } });
-    await stop(proc);
-    proc = launch();
-    expect(await running(proc)).toBe("auto");
-  } finally {
-    if (proc && proc.exitCode === null) await stop(proc);
-    await rm(dir, { recursive: true, force: true });
-  }
+    expect((await start()).mode).toBe("auto");
+  });
 }, 15_000);

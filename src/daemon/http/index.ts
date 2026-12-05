@@ -31,7 +31,7 @@ import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
 import { logger } from "../../utils/logger";
 import { VERSION } from "../../version";
-import type { ClientMode } from "../../utils/config";
+import { MissingEnclavaPinsError, type ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
 import { ConfigUnreadableError, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
 import {
@@ -155,7 +155,7 @@ type DaemonDeps = {
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
   primeEnclavaProviders?: () => Promise<void>;
-  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
@@ -565,6 +565,24 @@ function safeOrigin(baseUrl: string): string | undefined {
 
 /** Adapter wiring for one mode transition; the transition itself is pure. */
 function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
+  let persist = deps.persistTeeMode;
+  if (!persist) {
+    // Use the current file, not startup trust, for the config we will write.
+    // The read, switch and atomic save are synchronous within one transition.
+    try {
+      const config = loadDaemonConfigSync();
+      if (mode === "required" && !config.enclava?.pins?.length) {
+        throw new MissingEnclavaPinsError("required mode needs pins in config.json");
+      }
+      persist = (next) => saveDaemonConfig({ ...config, enclava: { ...config.enclava, mode: next } });
+    } catch (error) {
+      const cause = error instanceof ConfigUnreadableError ? error.cause : error;
+      if (mode === "required" && cause instanceof MissingEnclavaPinsError) {
+        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_trust", mode } };
+      }
+      return { status: 500, payload: { error: toErrorMessage(error), error_type: "tee_persist_failed", mode: deps.refundClient.getEnclavaMode() } };
+    }
+  }
   return switchTeeMode({
     mode,
     force,
@@ -579,10 +597,7 @@ function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
     verify: (pin) => checkEnclavaPinIdentity(deps.modelManager, pin),
     currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
     setMode: (next) => deps.refundClient.setEnclavaMode(next),
-    persist: deps.persistTeeMode ?? ((next) => {
-      const config = loadDaemonConfigSync();
-      saveDaemonConfig({ ...config, enclava: { ...(config.enclava ?? {}), mode: next } });
-    }),
+    persist,
   });
 }
 
@@ -797,7 +812,7 @@ export function createDaemonRequestHandler(deps: {
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
   primeEnclavaProviders?: () => Promise<void>;
-  /** Loaded trust pins; absent when no verifier/pins are configured. */
+  /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
