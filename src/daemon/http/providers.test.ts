@@ -232,6 +232,8 @@ function makeDeps(overrides: {
     lastModelsUpdate: Record<string, number>;
     modelsFromAllProviders: Record<string, unknown[]>;
   };
+  refreshProvidersAndModels?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
 }) {
   const baseUrlsList = overrides.baseUrlsList ?? [PROVIDER_A, PROVIDER_B];
   const providers = overrides.providers ?? [
@@ -255,6 +257,8 @@ function makeDeps(overrides: {
     store,
     discoveryAdapter: adapter,
     modelManager,
+    ...(overrides.refreshProvidersAndModels ? { refreshProvidersAndModels: overrides.refreshProvidersAndModels } : {}),
+    ...(overrides.primeEnclavaProviders ? { primeEnclavaProviders: overrides.primeEnclavaProviders } : {}),
     ...(overrides.tee ? {
       refundClient: { getEnclavaMode: () => overrides.tee!.mode },
       enclavaPins: [{ origin: new URL(overrides.tee.pin).origin }],
@@ -912,5 +916,27 @@ describe("wallet errors", () => {
     const res = await call(handler, "GET", "/wallet/receive/bolt11/missing");
     expect(res.status).toBe(404);
     expect(res.json()).toEqual({ error: "Mint quote not found" });
+  });
+});
+
+describe("GET /providers?refresh=true", () => {
+  it("primes pinned identities with force; a plain read does neither", async () => {
+    const primed: (boolean | undefined)[] = [];
+    let refreshed = 0;
+    const { handler } = makeDeps({
+      refreshProvidersAndModels: async () => {
+        refreshed += 1;
+      },
+      primeEnclavaProviders: async (force?: boolean) => {
+        primed.push(force);
+      },
+    });
+    expect((await call(handler, "GET", "/providers")).status).toBe(200);
+    expect(refreshed).toBe(0);
+    expect(primed).toEqual([]);
+
+    expect((await call(handler, "GET", "/providers?refresh=true")).status).toBe(200);
+    expect(refreshed).toBe(1);
+    expect(primed).toEqual([true]);
   });
 });

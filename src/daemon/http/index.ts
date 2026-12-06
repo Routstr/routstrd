@@ -1,9 +1,12 @@
 import { readSessionIdentity } from "./session-identity";
 import {
+  EnclavaTrustChangedError,
+  sameEnclavaTrust,
   switchTeeMode,
   teeSurface,
   isTeeEligible,
   TEE_MODES,
+  type EnclavaLoadedTrust,
   type TeeMode,
   type TeeSurface,
 } from "../enclava";
@@ -154,9 +157,11 @@ type DaemonDeps = {
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
-  primeEnclavaProviders?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
   /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
+  /** The identity-only trust spec this process loaded at startup. */
+  enclavaTrustSpec?: EnclavaLoadedTrust;
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -571,14 +576,30 @@ function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
     // The read, switch and atomic save are synchronous within one transition.
     try {
       const config = loadDaemonConfigSync();
-      if (mode === "required" && !config.enclava?.pins?.length) {
-        throw new MissingEnclavaPinsError("required mode needs pins in config.json");
+      if (mode === "required") {
+        const diskTrust = {
+          pins: config.enclava?.pins ?? [],
+          ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
+        };
+        if (!diskTrust.pins.length) {
+          throw new MissingEnclavaPinsError("required mode needs pins in config.json");
+        }
+        // The transport, pins and verifier were built at startup. A file that
+        // now names a different pin or verifier would be persisted as
+        // `required` while this process keeps serving the old trust, and the
+        // next start may refuse it. Compare before changing anything.
+        if (!sameEnclavaTrust(deps.enclavaTrustSpec, diskTrust)) {
+          throw new EnclavaTrustChangedError();
+        }
       }
       persist = (next) => saveDaemonConfig({ ...config, enclava: { ...config.enclava, mode: next } });
     } catch (error) {
       const cause = error instanceof ConfigUnreadableError ? error.cause : error;
       if (mode === "required" && cause instanceof MissingEnclavaPinsError) {
         return { status: 409, payload: { error: cause.message, error_type: "tee_requires_trust", mode } };
+      }
+      if (mode === "required" && cause instanceof EnclavaTrustChangedError) {
+        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_restart", mode } };
       }
       return { status: 500, payload: { error: toErrorMessage(error), error_type: "tee_persist_failed", mode: deps.refundClient.getEnclavaMode() } };
     }
@@ -811,9 +832,11 @@ export function createDaemonRequestHandler(deps: {
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
-  primeEnclavaProviders?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
   /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
+  /** The identity-only trust spec this process loaded at startup. */
+  enclavaTrustSpec?: EnclavaLoadedTrust;
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -2728,6 +2751,10 @@ export function createDaemonRequestHandler(deps: {
         if (forceRefresh) {
           logger.log("Force-refreshing providers from Nostr and fetching models...");
           await deps.refreshProvidersAndModels();
+          // An explicit refresh is the operator saying the cached signed
+          // identity may be stale, so prime it again with force. Startup and
+          // the scheduled pass keep reusing cached evidence.
+          await deps.primeEnclavaProviders?.(true);
         }
 
         // Unreachable nodes are hidden unless the caller asks for the whole

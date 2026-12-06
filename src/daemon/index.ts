@@ -118,17 +118,19 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       })
     : undefined;
 
-  // Load host trust before anything is written: a wrong path or hash must
+  // Load host trust before anything is written: a bad verifier override must
   // fail startup with config.json exactly as the operator left it, the same
-  // guarantee the loader gives for an unparseable file. This needs only the
-  // already-validated section, no adapters, and runs under `off` too so a
-  // later `providers tee required` needs no restart.
+  // guarantee the loader gives for an unparseable file. Pins carry identity
+  // only; loading them is not a check of the signed events or a live appraisal.
+  // This needs only the already-validated section, no adapters, and runs under
+  // `off` too so a later `providers tee required` needs no restart.
   const enclavaTrust = config.enclava?.pins?.length
     ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
     : undefined;
   startupProgress(
     enclavaTrust
-      ? `Enclava trust loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s).`
+      ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
+        "signed evidence and live appraisal are checked per request."
       : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
   );
 
@@ -183,12 +185,12 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // hidden behind a silent return.
   let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
-    ? () => {
+    ? (force = false) => {
         // The client is constructed after the wallet, later in startup; every
         // caller runs after startup, so an unassigned client here would be a
         // wiring bug, not a normal state, and is reported rather than hidden.
         if (!refundClient) throw new Error("Enclava priming requested before the client exists");
-        return reportPriming(() => refundClient!.primeEnclavaProviders(), daemonSdkLogger);
+        return reportPriming(() => refundClient!.primeEnclavaProviders(force), daemonSdkLogger);
       }
     : undefined;
   const primeEnclavaOrLog = (phase: string) =>
@@ -337,6 +339,13 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       ...(enclavaTrust
         ? {
             enclavaPins: enclavaTrust,
+            // What this process actually loaded. The mode switch compares it
+            // with config.json so `required` cannot be saved for a trust set
+            // the running transport never built.
+            enclavaTrustSpec: {
+              pins: config.enclava!.pins!,
+              ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
+            },
             enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
           }
         : {}),

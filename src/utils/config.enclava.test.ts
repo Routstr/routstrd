@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import type { EnclavaMode, EnclavaTrustSpec } from "@routstr/sdk/bun";
-import { validateEnclavaTrustSpec } from "@routstr/sdk/bun";
+import { loadEnclavaTrust, validateEnclavaTrustSpec } from "@routstr/sdk/bun";
 import { DEFAULT_CONFIG, ENCLAVA_MODES, validateEnclavaConfig } from "./config";
 
 /**
@@ -16,8 +16,6 @@ const PIN = {
   coordinate: `38421:${"ab".repeat(32)}:3`,
   releasePubkey: "cd".repeat(32),
   imageRepository: "ghcr.io/routstr/core",
-  policyPath: "/v/policies/provider.json",
-  policySha256: "ef".repeat(32),
 };
 const TRUST = { verifier: VERIFIER, pins: [PIN] };
 
@@ -101,5 +99,33 @@ describe("validateEnclavaConfig", () => {
     for (const raw of ["required", 1, [], true]) {
       expect(() => validateEnclavaConfig(raw)).toThrow(/enclava must be an object/);
     }
+  });
+
+  test("an identity-only pin loads with no policy or verifier file", async () => {
+    const loaded = validateEnclavaConfig({ mode: "off", pins: [PIN] });
+    expect(loaded.pins).toEqual([PIN]);
+    const [pin] = await loadEnclavaTrust({ pins: loaded.pins! });
+    expect(pin).toMatchObject({ origin: PIN.origin, coordinate: PIN.coordinate });
+    expect(typeof pin?.appraiser).toBe("function");
+    expect(pin).not.toHaveProperty("policyPath");
+    expect(pin).not.toHaveProperty("policySha256");
+  });
+
+  test.each(["policyPath", "policySha256"] as const)(
+    "rejects the retired pin field %s by name instead of silently changing the trust root",
+    (legacy) => {
+      const raw = { mode: "off", pins: [{ ...PIN, [legacy]: "ef".repeat(32) }] };
+      expect(() => validateEnclavaConfig(raw)).toThrow(
+        new RegExp(`enclava\\.pins\\[0\\]\\.${legacy} is no longer supported.*Remove policyPath and policySha256`),
+      );
+      // The whole section is refused, for `required` as well as trustless modes.
+      expect(() => validateEnclavaConfig({ ...raw, mode: "required" })).toThrow(legacy);
+    },
+  );
+
+  test("a retired pin field is refused in any position of the list", () => {
+    const other = { ...PIN, origin: "https://second.example" };
+    const raw = { mode: "off", pins: [other, { ...PIN, policyPath: "/gone/policy.json" }] };
+    expect(() => validateEnclavaConfig(raw)).toThrow(/pins\[1\]\.policyPath/);
   });
 });

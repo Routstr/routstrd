@@ -7,7 +7,9 @@
   `primeEnclavaOrLog` invocations for startup and scheduled refresh are inside
   `runDaemon`. Deleting either invocation would not currently fail a test.
 
-- Verification uses the packed SDK 0.6.0 artifact from SDK commit `5fe36666`,
-  not a symlink or the still-pinned 0.5.2 release. The daemon branch is local
-  until SDK 0.6.0 is published: bump the pin, regenerate the lockfile, remove
-  the overlay, and run all gates against the published SDK before pushing.
+- Earlier daemon tests used a locally packed SDK. Such runs test daemon wiring,
+  not production attestation or the published dependency graph. Before release,
+  use the SDK that combines the signed v2 image/platform release and node tag, regenerate
+  `bun.lock` (`package.json` requests 0.6.0; the lock still resolves 0.5.2),
+  remove the overlay, and run the gates with `bun install --frozen-lockfile`.
+  See the [README rollout requirements](../../README.md#enclava-tee-routing).

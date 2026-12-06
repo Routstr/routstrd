@@ -234,16 +234,48 @@ started with. Mode governs routing, not payments or spending limits. For example
 a refund of an existing balance at an unpinned provider can still go out over an
 unattested connection in `required` mode.
 
-Configure `enclava.pins` in `~/.routstrd/config.json` with the origins you approve.
-Each pin needs `origin`, `coordinate`, `releasePubkey`, `imageRepository`,
-`policyPath`, and `policySha256`. Use a policy file and hash you have approved;
-provider advertisements do not establish trust.
+Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
+approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
+`imageRepository`. The user does **not** create or download a local policy
+file. The daemon delegates attestation to the Routstr SDK:
+
+| Source | What it supplies |
+| --- | --- |
+| Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
+| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and references the exact release with its `attestation` tag. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
+| Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
+
+The SDK combines the signed inputs into `enclava-trust-policy-v1` for the
+bundled verifier. The node tag supplies its organization, application and
+org keyring checks. The SDK does not get these expected values from the live
+proof or pin an exact deployment ID. The node operator can redeploy the same
+app without asking the Routstr team to sign another release.
+
+**Rollout:** the image publisher must produce the v2 release with the signed
+platform and build facts. The node operator must reference its exact event ID
+and publish the node tag for the same origin. A legacy image-only release,
+missing node tag or expired release is not sufficient. Passing the local
+`providers tee` identity check is not a successful live appraisal. Packaging
+the daemon for release also requires updating the lockfile against the
+published SDK and verifying a clean frozen install.
 
 Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
-`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon checks the
-pinned policy and any override files against their hashes before saving config.
-Restart after changing trust material; switching modes does not reload it.
+`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon loads the
+pins and checks any override files against their hashes before saving config.
+Restart after changing trust material; switching modes does not reload it. A
+switch to `required` refuses with `409` (`tee_requires_restart`) when
+`config.json` no longer matches the trust this process loaded, and when the
+file has no pins at all (`tee_requires_trust`).
+
+`policyPath` and `policySha256` are gone: a pin is an identity, not a policy
+copy. The daemon refuses a pin that still carries either field so the migration
+is explicit rather than a silent change of what "approved" means.
+
+The daemon's npm package and its standalone release archives embed the SDK's
+Enclava verifier, so they ship its MIT license and third-party notices as
+`ENCLAVA-VERIFIER-LICENSE` and `ENCLAVA-VERIFIER-THIRD-PARTY-NOTICES.txt`, both
+copied from the installed `@routstr/sdk` by `scripts/copy-enclava-notices.ts`.
 
 ### Offline Cashu sends
 

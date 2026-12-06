@@ -123,10 +123,12 @@ export interface RoutstrdConfig {
   /** Automatic update checks, startup prompts and notices. Defaults to true. */
   updateCheck?: boolean;
   /**
-   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode` selects which origins may serve
-   * inference, wallet and refund traffic; `verifier` and `pins` are host-owned
-   * trust material validated by the SDK (`validateEnclavaTrustSpec`), never by
-   * provider metadata. Defaults to `off` with no pins.
+   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode`
+   * selects which origins may serve inference, wallet and refund traffic.
+   * `pins` identify the node and image release authority. The SDK combines
+   * the signed node listing and image/platform release with its safety baseline;
+   * there is no local policy file. `verifier` optionally overrides the
+   * verifier bundled with the SDK.
    */
   enclava?: EnclavaDaemonConfig;
 }
@@ -180,6 +182,21 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
   if (pins !== undefined && !Array.isArray(pins)) {
     throw new TypeError("config.enclava.pins must be an array");
   }
+  // Never silently ignore a previously pinned local policy.
+  if (Array.isArray(pins)) {
+    pins.forEach((pin, index) => {
+      if (!isRecord(pin)) throw new TypeError(`config.enclava.pins[${index}] must be an object`);
+      for (const legacy of ["policyPath", "policySha256"]) {
+        if (legacy in pin) {
+          throw new TypeError(
+            `config.enclava.pins[${index}].${legacy} is no longer supported. Remove policyPath and policySha256 ` +
+              "from every pin; keep origin, coordinate, releasePubkey and imageRepository. " +
+              "The SDK checks the node operator's 38421 listing and the Routstr team's 8428 image/platform release against SDK safety rules.",
+          );
+        }
+      }
+    });
+  }
   const hasPins = Array.isArray(pins) && pins.length > 0;
   if (!hasPins) {
     if (verifier !== undefined) {
@@ -192,9 +209,9 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
     }
     return { mode };
   }
-  // The SDK is the authority on origin, coordinate and hash shape.
-  validateEnclavaTrustSpec({ verifier, pins });
-  return { mode, ...(verifier && { verifier }), pins };
+  // The SDK is the authority on pin and verifier shape.
+  const validated = validateEnclavaTrustSpec({ ...(verifier ? { verifier } : {}), pins });
+  return { mode, ...(validated.verifier && { verifier: validated.verifier }), pins: validated.pins };
 }
 
 /**
