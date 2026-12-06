@@ -16,12 +16,17 @@ export interface PrimingLogger {
   error: (...args: unknown[]) => void;
 }
 
-/** Report per-origin priming rejections; rethrow only if priming itself failed. */
+/**
+ * Report per-origin priming rejections; rethrow only if priming itself failed.
+ * `force` is forwarded to the transport: an explicit operator refresh must
+ * re-read cached evidence, while startup and scheduled passes reuse it.
+ */
 export async function primeEnclavaProviders(
-  prime: () => Promise<Map<string, PromiseSettledResult<void>>>,
+  prime: (force?: boolean) => Promise<Map<string, PromiseSettledResult<void>>>,
   logger: PrimingLogger,
+  force = false,
 ): Promise<void> {
-  const results = await prime();
+  const results = await prime(force);
   for (const [origin, result] of results) {
     if (result.status === "rejected") {
       logger.warn(`Enclava identity for ${origin} not available: ${String(result.reason)}`);

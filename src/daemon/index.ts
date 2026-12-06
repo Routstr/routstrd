@@ -129,7 +129,8 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     : undefined;
   startupProgress(
     enclavaTrust
-      ? `Enclava trust loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s).`
+      ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
+        "signed evidence and live appraisal are checked per request."
       : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
   );
 
@@ -184,12 +185,12 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // hidden behind a silent return.
   let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
-    ? () => {
+    ? (force = false) => {
         // The client is constructed after the wallet, later in startup; every
         // caller runs after startup, so an unassigned client here would be a
         // wiring bug, not a normal state, and is reported rather than hidden.
         if (!refundClient) throw new Error("Enclava priming requested before the client exists");
-        return reportPriming(() => refundClient!.primeEnclavaProviders(), daemonSdkLogger);
+        return reportPriming(() => refundClient!.primeEnclavaProviders(force), daemonSdkLogger);
       }
     : undefined;
   const primeEnclavaOrLog = (phase: string) =>

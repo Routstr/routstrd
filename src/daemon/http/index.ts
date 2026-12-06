@@ -157,7 +157,7 @@ type DaemonDeps = {
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
-  primeEnclavaProviders?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
   /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
   /** The identity-only trust spec this process loaded at startup. */
@@ -832,7 +832,7 @@ export function createDaemonRequestHandler(deps: {
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
   /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
-  primeEnclavaProviders?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
   /** Loaded trust pins; absent when no pins are configured. */
   enclavaPins?: readonly EnclavaProviderPin[];
   /** The identity-only trust spec this process loaded at startup. */
@@ -2751,6 +2751,10 @@ export function createDaemonRequestHandler(deps: {
         if (forceRefresh) {
           logger.log("Force-refreshing providers from Nostr and fetching models...");
           await deps.refreshProvidersAndModels();
+          // An explicit refresh is the operator saying the cached signed
+          // identity may be stale, so prime it again with force. Startup and
+          // the scheduled pass keep reusing cached evidence.
+          await deps.primeEnclavaProviders?.(true);
         }
 
         // Unreachable nodes are hidden unless the caller asks for the whole

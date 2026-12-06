@@ -100,13 +100,29 @@ describe("the SDK primitive the daemon's priming relies on", () => {
     const client = new RoutstrClient({} as never, {} as never, {} as never, "min", "apikeys", {
       enclava: { mode: "required", transport },
     });
-    const prime = () => client.primeEnclavaProviders();
-    // Startup and one scheduled pass: two phases, two primes.
+    const prime = (force?: boolean) => client.primeEnclavaProviders(force);
+    // Startup and one scheduled pass: two phases, two primes. Neither forces
+    // a re-read of cached evidence.
     await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "startup");
     await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "scheduled refresh");
+    // An explicit operator refresh is the only phase that forces.
+    await primeEnclavaProviders(prime, logger(), true);
     expect(primed).toEqual([
       { coordinate: COORDINATE, origin: ORIGIN, force: false },
       { coordinate: COORDINATE, origin: ORIGIN, force: false },
+      { coordinate: COORDINATE, origin: ORIGIN, force: true },
     ]);
+  });
+
+  test("force is forwarded to the SDK primitive, and omitted means not forced", async () => {
+    const seen: (boolean | undefined)[] = [];
+    const prime = async (force?: boolean) => {
+      seen.push(force);
+      return new Map<string, PromiseSettledResult<void>>();
+    };
+    await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "startup");
+    await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "scheduled refresh");
+    await primeEnclavaProviders(prime, logger(), true);
+    expect(seen).toEqual([false, false, true]);
   });
 });
