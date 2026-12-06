@@ -130,7 +130,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   startupProgress(
     enclavaTrust
       ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
-        "signed evidence and live appraisal are checked per request."
+        "signed listing and live appraisal are checked per request."
       : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
   );
 

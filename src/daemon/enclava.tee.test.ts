@@ -32,7 +32,7 @@ function harness(overrides: Partial<SwitchDeps> = {}) {
     setManuallyEnabled: (origins) => {
       state.enabled = origins;
     },
-    verify: ({ origin }) => ({ ok: true, origin, imageDigest: "unused" }),
+    verify: ({ origin }) => ({ ok: true, origin, listingId: "unused" }),
     currentMode: () => state.mode,
     setMode: (mode) => {
       state.mode = mode;
@@ -98,7 +98,7 @@ describe("switchTeeMode", () => {
   test("identity findings are reported per origin and the enable is rolled back; force proceeds", async () => {
     const verify: SwitchDeps["verify"] = ({ origin }) => origin === PIN_A.origin
       ? { ok: false, origin, code: "ENCLAVA_IDENTITY_UNAVAILABLE", reason: "prime Enclava discovery" }
-      : { ok: true, origin, imageDigest: "unused" };
+      : { ok: true, origin, listingId: "unused" };
     const { deps, state } = harness({ mode: "required", pins: [PIN_A, PIN_B], verify, persist: (m) => state.persisted.push(m) });
     const refused = await switchTeeMode(deps);
     expect(refused.status).toBe(409);

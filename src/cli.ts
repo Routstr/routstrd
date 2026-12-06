@@ -1812,7 +1812,7 @@ providersCmd
       console.log(output.pinned.length ? "Approved origins (stored identity evidence only):" : "No pins configured.");
       for (const identity of output.identities) {
         console.log(identity.ok
-          ? `  - ${identity.origin}: verified (${identity.imageDigest})`
+          ? `  - ${identity.origin}: verified (listing ${identity.listingId})`
           : `  - ${identity.origin}: ${identity.code} — ${identity.reason}`);
       }
       return;

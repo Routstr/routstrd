@@ -17,7 +17,7 @@ import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
 import { StringDecoder } from "node:string_decoder";
 import {
-  checkEnclavaPinIdentity,
+  checkEnclavaPinListing,
   type EnclavaProviderPin,
   routeRequests,
   beginRequestLifecycle,
@@ -615,7 +615,7 @@ function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
       deps.discoveryAdapter.setManuallyEnabledProviders?.(origins);
       deps.store.getState().setManuallyEnabledProviders(origins);
     },
-    verify: (pin) => checkEnclavaPinIdentity(deps.modelManager, pin),
+    verify: (pin) => checkEnclavaPinListing(deps.modelManager, pin),
     currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
     setMode: (next) => deps.refundClient.setEnclavaMode(next),
     persist,
@@ -2231,7 +2231,7 @@ export function createDaemonRequestHandler(deps: {
     if (req.method === "GET" && url.pathname === "/providers/tee") {
       const tee = currentTeeSurface(deps);
       const identities = (deps.enclavaPins ?? []).map((pin) =>
-        checkEnclavaPinIdentity(deps.modelManager, pin),
+        checkEnclavaPinListing(deps.modelManager, pin),
       );
       sendJson(res, 200, { output: { ...tee, identities } });
       return;

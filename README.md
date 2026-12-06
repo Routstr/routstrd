@@ -236,13 +236,26 @@ unattested connection in `required` mode.
 
 Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
 approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
-`imageRepository`. The user does **not** create or download a local policy
-file. The daemon delegates attestation to the Routstr SDK:
+`imageRepository`; no policy file, release id or verifier path is involved:
+
+```json
+"enclava": {
+  "mode": "off",
+  "pins": [{
+    "origin": "https://provider.example",
+    "coordinate": "38421:<hex node pubkey>:<d>",
+    "releasePubkey": "<hex release signer>",
+    "imageRepository": "ghcr.io/routstr/core"
+  }]
+}
+```
+
+The user does **not** create or download a local policy file. The daemon delegates attestation to the Routstr SDK:
 
 | Source | What it supplies |
 | --- | --- |
 | Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
-| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and references the exact release with its `attestation` tag. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
+| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and carries the three-element `["attestation", "enclava-tee", origin]` tag; the release is resolved per request and is not pinned by event id. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
 | Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
 
 The SDK combines the signed inputs into `enclava-trust-policy-v1` for the
@@ -252,8 +265,8 @@ proof or pin an exact deployment ID. The node operator can redeploy the same
 app without asking the Routstr team to sign another release.
 
 **Rollout:** the image publisher must produce the v2 release with the signed
-platform and build facts. The node operator must reference its exact event ID
-and publish the node tag for the same origin. A legacy image-only release,
+platform and build facts. The node operator must publish the node tag for the
+same origin; the release is resolved from the signed listing per request. A legacy image-only release,
 missing node tag or expired release is not sufficient. Passing the local
 `providers tee` identity check is not a successful live appraisal. Packaging
 the daemon for release also requires updating the lockfile against the
