@@ -102,24 +102,21 @@ describe("validateEnclavaConfig", () => {
   });
 
   test("an identity-only pin loads with no policy or verifier file", async () => {
-    // The expected image policy is authenticated inside the signed kind-8428
-    // release, so a valid pin carries no path or hash to keep in step.
     const loaded = validateEnclavaConfig({ mode: "off", pins: [PIN] });
     expect(loaded.pins).toEqual([PIN]);
     const [pin] = await loadEnclavaTrust({ pins: loaded.pins! });
     expect(pin).toMatchObject({ origin: PIN.origin, coordinate: PIN.coordinate });
     expect(typeof pin?.appraiser).toBe("function");
     expect(pin).not.toHaveProperty("policyPath");
+    expect(pin).not.toHaveProperty("policySha256");
   });
 
   test.each(["policyPath", "policySha256"] as const)(
     "rejects the retired pin field %s by name instead of silently changing the trust root",
     (legacy) => {
-      // Dropping the field would read as "my approved policy is in use" while
-      // the release signer decides instead, so the migration has to be explicit.
       const raw = { mode: "off", pins: [{ ...PIN, [legacy]: "ef".repeat(32) }] };
       expect(() => validateEnclavaConfig(raw)).toThrow(
-        new RegExp(`enclava\\.pins\\[0\\]\\.${legacy} is no longer supported.*signed 8428 release`),
+        new RegExp(`enclava\\.pins\\[0\\]\\.${legacy} is no longer supported.*Remove policyPath and policySha256`),
       );
       // The whole section is refused, for `required` as well as trustless modes.
       expect(() => validateEnclavaConfig({ ...raw, mode: "required" })).toThrow(legacy);

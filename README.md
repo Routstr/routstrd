@@ -236,12 +236,22 @@ unattested connection in `required` mode.
 
 Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
 approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
-`imageRepository` — no policy file to maintain. The expected image policy
-(measurements, TCB, deployment identity and required checks) is authenticated
-inside the provider's signed kind-8428 release, which the SDK verifies against
-the pinned signer before any appraisal; the SDK refuses a release whose policy
-drops a baseline check, weakens TLS channel binding, or names a different
-image digest. Provider advertisements do not establish trust.
+`imageRepository`. The user does **not** create or download a local policy
+file. The daemon delegates attestation to the Routstr SDK:
+
+| Source | What it supplies |
+| --- | --- |
+| Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
+| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and references the exact release with its existing `attestation` tag. No new listing tag is required. Org, app and org keyring details, if present, are attribution, not proof of confidentiality. |
+| Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
+
+**Rollout blocker:** the current bundled upstream verifier requires tenant-specific
+allowlists; it does not support this operator-neutral policy. Attested requests
+must fail closed until a compatible verifier and SDK are available. Do not copy
+IDs or trust anchors from the node’s proof to satisfy the old schema. Passing
+the local `providers tee` identity check is not a successful live appraisal.
+The daemon release also needs its lockfile updated against the published SDK
+and CI to produce a release candidate with the required platform/build facts.
 
 Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,

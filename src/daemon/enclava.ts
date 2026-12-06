@@ -167,7 +167,7 @@ export interface TeeSwitchDeps<Pin extends { origin: string }> {
   manuallyEnabled: readonly string[];
   /** Replace the manual-enable list (adapter and store mirror). */
   setManuallyEnabled: (origins: string[]) => void;
-  /** Store-only verification of one pin’s signed release and digest. */
+  /** Store-only SDK check of the pinned node listing and its referenced release; not a live appraisal. */
   verify: (pin: Pin) => EnclavaPinIdentityCheck;
   currentMode: () => TeeMode;
   setMode: (mode: TeeMode) => void;

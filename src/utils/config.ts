@@ -125,10 +125,10 @@ export interface RoutstrdConfig {
   /**
    * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode`
    * selects which origins may serve inference, wallet and refund traffic.
-   * `pins` are identities only: the expected image policy is authenticated
-   * inside each provider's signed kind-8428 release, never read from a local
-   * file or taken from provider metadata. `verifier` optionally overrides the
-   * verifier bundled with the SDK. Defaults to `off` with no pins.
+   * `pins` identify the node and image release authority. The SDK combines
+   * the signed node listing and image/platform release with its safety baseline;
+   * there is no local policy file. `verifier` optionally overrides the
+   * verifier bundled with the SDK.
    */
   enclava?: EnclavaDaemonConfig;
 }
@@ -182,19 +182,16 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
   if (pins !== undefined && !Array.isArray(pins)) {
     throw new TypeError("config.enclava.pins must be an array");
   }
-  // One-time migration: the expected image policy moved into the provider's
-  // signed kind-8428 release. Leaving a stale path/hash in the file would read
-  // as "my approved policy is in use" while the release signer decides instead,
-  // so refuse it by name rather than dropping it silently.
+  // Never silently ignore a previously pinned local policy.
   if (Array.isArray(pins)) {
     pins.forEach((pin, index) => {
       if (!isRecord(pin)) throw new TypeError(`config.enclava.pins[${index}] must be an object`);
       for (const legacy of ["policyPath", "policySha256"]) {
         if (legacy in pin) {
           throw new TypeError(
-            `config.enclava.pins[${index}].${legacy} is no longer supported; the image policy now comes ` +
-              "from the provider's signed 8428 release. Remove policyPath and policySha256 from every pin " +
-              "(origin, coordinate, releasePubkey and imageRepository stay)",
+            `config.enclava.pins[${index}].${legacy} is no longer supported. Remove policyPath and policySha256 ` +
+              "from every pin; keep origin, coordinate, releasePubkey and imageRepository. " +
+              "The SDK checks the node operator's 38421 listing and the Routstr team's 8428 image/platform release against SDK safety rules.",
           );
         }
       }
@@ -212,9 +209,7 @@ export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
     }
     return { mode };
   }
-  // The SDK is the authority on origin, coordinate and verifier shape. Store
-  // what it validated: a pin is identity-only, so any legacy policy path or
-  // hash left in an edited file is dropped rather than carried forward.
+  // The SDK is the authority on pin and verifier shape.
   const validated = validateEnclavaTrustSpec({ ...(verifier ? { verifier } : {}), pins });
   return { mode, ...(validated.verifier && { verifier: validated.verifier }), pins: validated.pins };
 }

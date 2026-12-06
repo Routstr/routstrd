@@ -121,7 +121,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // Load host trust before anything is written: a bad verifier override must
   // fail startup with config.json exactly as the operator left it, the same
   // guarantee the loader gives for an unparseable file. Pins carry identity
-  // only; each release's signed policy is checked when its identity is read.
+  // only; loading them is not a check of the signed events or a live appraisal.
   // This needs only the already-validated section, no adapters, and runs under
   // `off` too so a later `providers tee required` needs no restart.
   const enclavaTrust = config.enclava?.pins?.length

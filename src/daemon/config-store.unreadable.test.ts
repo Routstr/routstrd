@@ -114,6 +114,17 @@ describe("loadDaemonConfig (F1)", () => {
     expect(readFileSync(file, "utf-8")).toBe(legacy);
   });
 
+  test("retired local Enclava policy pins are not silently migrated on disk", async () => {
+    const { store, file } = await freshStore();
+    const original = JSON.stringify({ enclava: { mode: "required", pins: [{
+      origin: "https://provider.example", coordinate: `38421:${"ab".repeat(32)}:3`, releasePubkey: "cd".repeat(32),
+      imageRepository: "ghcr.io/routstr/core", policyPath: "/old/policy.json", policySha256: "ef".repeat(32),
+    }] } });
+    writeFileSync(file, original);
+    await expect(store.loadDaemonConfig()).rejects.toThrow(/Remove policyPath and policySha256/);
+    expect(readFileSync(file, "utf-8")).toBe(original);
+  });
+
   test("a config with no enclava key stays byte-identical across a startup rewrite of port/host/provider", async () => {
     const { store, file } = await freshStore();
     const original = JSON.stringify({ port: 9001, host: "0.0.0.0", provider: "https://p.example", updateCheck: false }, null, 2);

@@ -306,8 +306,7 @@ it("loads pins with the bundled verifier even in off, but cannot persist require
   await withRestartDaemon(async ({ dir, file, url, start }) => {
     const config = JSON.parse(await readFile(file, "utf8"));
     const { origin, coordinate, releasePubkey, imageRepository } = PIN_A;
-    // Identity only: the release's signed policy is checked at request time,
-    // so a pins-only config needs no local policy or verifier file.
+    // Startup loads only pin identities. The SDK needs no policy or verifier file here.
     const pin = { origin, coordinate, releasePubkey, imageRepository };
     await writeFile(file, JSON.stringify({ ...config, enclava: { mode: "off", pins: [pin] } }));
     expect(await start()).toMatchObject({ mode: "off", pinned: [origin] });
