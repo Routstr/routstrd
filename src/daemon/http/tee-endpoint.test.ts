@@ -163,7 +163,7 @@ describe("POST /providers/tee", () => {
     }
   });
 
-  it("requires the signed node tag for the pinned origin, without changing the team release or appraising", async () => {
+  it("requires the signed node tag for the pinned origin, without resolving a release or appraising", async () => {
     const nodeKey = new Uint8Array(32).fill(1);
     const teamKey = new Uint8Array(32).fill(2);
     const created_at = Math.floor(Date.now() / 1000);
@@ -181,12 +181,14 @@ describe("POST /providers/tee", () => {
     const pins = await loadEnclavaTrust({ pins: [{ origin, imageRepository,
       coordinate: `38421:${getPublicKey(nodeKey)}:1`, releasePubkey: release.pubkey,
     }] });
-    const tags = [["d", "1"], ["u", origin], ["attestation", "enclava-tee", origin, release.id]];
+    // The listing names only the scheme and origin; the release is resolved
+    // per request, so no release id appears in the tag or the pin.
+    const tags = [["d", "1"], ["u", origin], ["attestation", "enclava-tee", origin]];
     const listing = (tags: string[][]) => finalizeEvent({ kind: 38421, created_at, content: "", tags }, nodeKey);
     let announcement = listing(tags);
     const client = clientStub();
     const { handle, network } = harness({ client, pins,
-      readIdentity: () => ({ announcement, release, releaseId: release.id }),
+      readIdentity: () => ({ announcement }),
     });
     const switchRequired = () => handle("POST", "/providers/tee", { mode: "required" });
 
@@ -195,12 +197,20 @@ describe("POST /providers/tee", () => {
     expect(missingTag.json()).toMatchObject({ error_type: "tee_identity_unverified" });
     expect(client.getEnclavaMode()).toBe("off");
 
-    // Only the node operator publishes a new listing; the same team release is still used.
+    // Only the node operator publishes a new listing; no team release changes.
     announcement = listing([...tags, ["enclava-node-v1", origin, "b7ce61ba-c388-4643-84de-59b7df50cd47",
       "eadd68ac-58ce-4a51-84bc-d926464d0c77", "cd".repeat(32)]]);
     expect((await switchRequired()).status).toBe(200);
     expect(client.getEnclavaMode()).toBe("required");
     expect(network).not.toHaveBeenCalled();
+
+    // The readiness surface reports the signed listing it checked, not an
+    // image digest: release resolution and appraisal happen per request.
+    const tee = await handle("GET", "/providers/tee");
+    expect(tee.status).toBe(200);
+    expect(tee.json().output.identities).toEqual([
+      { ok: true, origin, listingId: announcement.id },
+    ]);
   });
 
   it("serializes two concurrent switches so the stored mode equals the client mode", async () => {
