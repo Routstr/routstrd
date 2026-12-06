@@ -39,7 +39,7 @@ const scenario = process.argv[2];
 
 switch (scenario) {
   case "fresh-install": {
-    assert(loadDaemonConfigSync().autoModelPath === false, "autoModelPath must default to false");
+    assert(loadDaemonConfigSync().autoModelPath === true, "autoModelPath must default to true");
     saveDaemonConfig({
       ...baseConfig,
       autoModelPath: true,

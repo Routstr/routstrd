@@ -182,8 +182,8 @@ routstrd clients --disable-automatic-refresh
 routstrd clients --enable-automatic-refresh
 ```
 
-Show or toggle automatic model-path selection (applied to the running daemon
-immediately — no restart):
+Show or toggle automatic model-path selection (enabled by default; applied to
+the running daemon immediately — no restart):
 ```sh
 routstrd models auto-model-path          # show the current setting
 routstrd models auto-model-path on
@@ -498,12 +498,12 @@ Request body for `POST`:
 { "enabled": true }
 ```
 
-Reads or writes `autoModelPath` in the daemon's `config.json`, and applies it to
-routing immediately. `enabled` must be a boolean; anything else is a `400`
-rather than a silent disable. Both verbs return the live value (`autoModelPath`)
-and the value on disk (`configured`): they differ only when `config.json` was
-edited by hand, which still needs a restart to take effect. Manage it with
-`routstrd models auto-model-path`.
+Reads or writes `autoModelPath` in the daemon's `config.json` (enabled by
+default), and applies it to routing immediately. `enabled` must be a boolean;
+anything else is a `400` rather than a silent disable. Both verbs return the
+live value (`autoModelPath`) and the value on disk (`configured`): they differ
+only when `config.json` was edited by hand, which still needs a restart to take
+effect. Manage it with `routstrd models auto-model-path`.
 
 #### Route Request
 ```
@@ -586,7 +586,7 @@ Configuration is stored in `~/.routstrd/config.json`:
   "port": 8008,
   "host": "127.0.0.1",
   "provider": null,
-  "autoModelPath": false,
+  "autoModelPath": true,
   "autoRefresh": { "enabled": true }
 }
 ```
@@ -598,13 +598,18 @@ every 21 minutes. Set it to `false` (or run
 refresh manually with `routstrd clients --manual-refresh`. `autoRefresh.intervalMs`
 overrides the 21-minute interval.
 
-`autoModelPath` defaults to `false`. Set it to `true` to let the SDK automatically
-choose and pin an advertised model path for `deepseek-v4.1-flash` requests.
-Explicit `x-routstr-model-path` request headers work independently of this
-setting and take precedence. Change it with
+`autoModelPath` (default `true`) lets the SDK automatically choose and pin an
+advertised model path for `deepseek-v4.1-flash` requests. Set it to `false` to
+route without model-path pinning. Explicit `x-routstr-model-path` request
+headers work independently of this setting and take precedence. Change it with
 `routstrd models auto-model-path on|off|toggle`: the daemon applies the new value
 to the next routed request, so editing the file by hand is only useful together
 with a restart.
+
+No action is needed on upgrade: files written before `autoModelPath` defaulted
+to `true` are migrated once (see `configVersion`), so the new default applies to
+existing installs too. Run `routstrd models auto-model-path off` to opt out; that
+choice is versioned and survives restarts and upgrades.
 
 `provider` pins every request to one node (same strict behavior as the
 `x-routstr-provider` header / `?provider=` query). Leave it `null` to let the

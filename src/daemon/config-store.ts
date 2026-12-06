@@ -12,6 +12,7 @@ import {
   CONFIG_DIR,
   CONFIG_FILE,
   DEFAULT_CONFIG,
+  migrateLegacyConfig,
   validateEnclavaConfig,
   type RoutstrdConfig,
 } from "../utils/config";
@@ -57,12 +58,13 @@ export function cachedConfigError(): ConfigUnreadableError | undefined {
 
 function mergeConfig(content: string): RoutstrdConfig {
   const parsed = JSON.parse(content) as Record<string, unknown>;
-  const merged = { ...DEFAULT_CONFIG, ...parsed, ...envConfigOverrides() };
+  const migrated = migrateLegacyConfig(parsed);
+  const merged = { ...DEFAULT_CONFIG, ...migrated, ...envConfigOverrides() };
   // Validation lives inside the load path so one cached failure covers both
   // an unparseable file and a schema the daemon refuses to run with. Only a
   // configured section is kept: a startup rewrite must not write an enclava
   // block nobody configured.
-  if (parsed.enclava !== undefined) merged.enclava = validateEnclavaConfig(parsed.enclava);
+  if (migrated.enclava !== undefined) merged.enclava = validateEnclavaConfig(migrated.enclava);
   return merged;
 }
 
