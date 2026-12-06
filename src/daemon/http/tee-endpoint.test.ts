@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { EnclavaProviderPin } from "@routstr/sdk/bun";
+import { loadEnclavaTrust, type EnclavaProviderPin } from "@routstr/sdk/bun";
+import { finalizeEvent, getPublicKey } from "nostr-tools";
 import { createDaemonRequestHandler } from "./index";
 import type { TeeMode } from "../enclava";
 
@@ -160,6 +161,46 @@ describe("POST /providers/tee", () => {
     } finally {
       fetch.mockRestore();
     }
+  });
+
+  it("requires the signed node tag for the pinned origin, without changing the team release or appraising", async () => {
+    const nodeKey = new Uint8Array(32).fill(1);
+    const teamKey = new Uint8Array(32).fill(2);
+    const created_at = Math.floor(Date.now() / 1000);
+    const { origin, imageRepository } = PIN_A;
+    const image_digest = `sha256:${"bb".repeat(32)}`;
+    const release = finalizeEvent({ kind: 8428, created_at, tags: [], content: JSON.stringify({
+      schema: "routstr.enclava-image-release.v2", scheme: "enclava-tee", image: `${imageRepository}@${image_digest}`,
+      image_digest, platform: {
+        measurement: "1".repeat(96), runtime_class: "kata-qemu-snp", platform_release_version: "test-platform-1",
+        attestation_proxy_digest: `sha256:${"2".repeat(64)}`, caddy_digest: `sha256:${"3".repeat(64)}`,
+        policy_signing_pubkey: "4".repeat(64),
+        provenance_builder_id: "https://github.com/Routstr/routstr-core/actions/runs/123/attempts/1",
+      },
+    }) }, teamKey);
+    const pins = await loadEnclavaTrust({ pins: [{ origin, imageRepository,
+      coordinate: `38421:${getPublicKey(nodeKey)}:1`, releasePubkey: release.pubkey,
+    }] });
+    const tags = [["d", "1"], ["u", origin], ["attestation", "enclava-tee", origin, release.id]];
+    const listing = (tags: string[][]) => finalizeEvent({ kind: 38421, created_at, content: "", tags }, nodeKey);
+    let announcement = listing(tags);
+    const client = clientStub();
+    const { handle, network } = harness({ client, pins,
+      readIdentity: () => ({ announcement, release, releaseId: release.id }),
+    });
+    const switchRequired = () => handle("POST", "/providers/tee", { mode: "required" });
+
+    const missingTag = await switchRequired();
+    expect(missingTag.status).toBe(409);
+    expect(missingTag.json()).toMatchObject({ error_type: "tee_identity_unverified" });
+    expect(client.getEnclavaMode()).toBe("off");
+
+    // Only the node operator publishes a new listing; the same team release is still used.
+    announcement = listing([...tags, ["enclava-node-v1", origin, "b7ce61ba-c388-4643-84de-59b7df50cd47",
+      "eadd68ac-58ce-4a51-84bc-d926464d0c77", "cd".repeat(32)]]);
+    expect((await switchRequired()).status).toBe(200);
+    expect(client.getEnclavaMode()).toBe("required");
+    expect(network).not.toHaveBeenCalled();
   });
 
   it("serializes two concurrent switches so the stored mode equals the client mode", async () => {

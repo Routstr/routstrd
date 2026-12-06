@@ -9,7 +9,7 @@
 
 - Earlier daemon tests used a locally packed SDK. Such runs test daemon wiring,
   not production attestation or the published dependency graph. Before release,
-  use the SDK that supports the portable image/platform contract, regenerate
+  use the SDK that combines the signed v2 image/platform release and node tag, regenerate
   `bun.lock` (`package.json` requests 0.6.0; the lock still resolves 0.5.2),
   remove the overlay, and run the gates with `bun install --frozen-lockfile`.
-  See the [README rollout blocker](../../README.md#enclava-tee-routing).
+  See the [README rollout requirements](../../README.md#enclava-tee-routing).

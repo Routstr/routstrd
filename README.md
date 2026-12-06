@@ -242,16 +242,22 @@ file. The daemon delegates attestation to the Routstr SDK:
 | Source | What it supplies |
 | --- | --- |
 | Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
-| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and references the exact release with its existing `attestation` tag. No new listing tag is required. Org, app and org keyring details, if present, are attribution, not proof of confidentiality. |
+| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and references the exact release with its `attestation` tag. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
 | Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
 
-**Rollout blocker:** the current bundled upstream verifier requires tenant-specific
-allowlists; it does not support this operator-neutral policy. Attested requests
-must fail closed until a compatible verifier and SDK are available. Do not copy
-IDs or trust anchors from the node’s proof to satisfy the old schema. Passing
-the local `providers tee` identity check is not a successful live appraisal.
-The daemon release also needs its lockfile updated against the published SDK
-and CI to produce a release candidate with the required platform/build facts.
+The SDK combines the signed inputs into `enclava-trust-policy-v1` for the
+bundled verifier. The node tag supplies its organization, application and
+org keyring checks. The SDK does not get these expected values from the live
+proof or pin an exact deployment ID. The node operator can redeploy the same
+app without asking the Routstr team to sign another release.
+
+**Rollout:** the image publisher must produce the v2 release with the signed
+platform and build facts. The node operator must reference its exact event ID
+and publish the node tag for the same origin. A legacy image-only release,
+missing node tag or expired release is not sufficient. Passing the local
+`providers tee` identity check is not a successful live appraisal. Packaging
+the daemon for release also requires updating the lockfile against the
+published SDK and verifying a clean frozen install.
 
 Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
