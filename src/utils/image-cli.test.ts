@@ -11,9 +11,11 @@ import {
   imageModels,
   isImageGenerationModel,
   isStdoutOutput,
+  MAX_IMAGE_BYTES,
   normalizeFormat,
   outputPaths,
   parseImagesResponse,
+  readCappedBody,
   requiresInputImage,
   satsPerImage,
   selectDefaultImageModel,
@@ -561,5 +563,40 @@ describe("findUsageRow", () => {
     expect(findUsageRow(undefined, "x", 0)).toBeUndefined();
     expect(findUsageRow({}, "x", 0)).toBeUndefined();
     expect(findUsageRow([null, "row", { modelId: "x" }], "x", 0)).toBeUndefined();
+  });
+});
+
+describe("readCappedBody", () => {
+  const streamOf = (chunks: number[][]) =>
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(new Uint8Array(chunk));
+        controller.close();
+      },
+    });
+
+  test("joins the chunks it is given", async () => {
+    const bytes = await readCappedBody(streamOf([[1, 2], [3], [4, 5, 6]]), MAX_IMAGE_BYTES);
+    expect([...bytes]).toEqual([1, 2, 3, 4, 5, 6]);
+  });
+
+  test("returns nothing for an empty body", async () => {
+    expect((await readCappedBody(streamOf([]), MAX_IMAGE_BYTES)).length).toBe(0);
+  });
+
+  test("stops mid-stream instead of buffering past the limit", async () => {
+    // The guard has to fire *while* reading: a provider that streams without end
+    // must not be able to fill memory before the size is known.
+    const error = await readCappedBody(
+      streamOf([[1, 1, 1], [2, 2, 2], [3, 3, 3]]),
+      4,
+    ).catch((e: Error) => e);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("larger than 4 B");
+  });
+
+  test("accepts a body exactly at the limit", async () => {
+    const bytes = await readCappedBody(streamOf([[1, 2], [3, 4]]), 4);
+    expect([...bytes]).toEqual([1, 2, 3, 4]);
   });
 });

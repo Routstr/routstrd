@@ -450,6 +450,53 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/**
+ * Ceiling on an image fetched from a URL.
+ *
+ * The URL comes from the provider node, so its size is not this process's to
+ * trust: a node that streams without end would otherwise be read into memory
+ * until the CLI dies. 64 MB is far above any catalogue model's output (a 4K
+ * PNG is a few megabytes) and low enough to fail fast.
+ */
+export const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Read a response body, refusing to buffer more than `limit` bytes.
+ *
+ * Chunked rather than `arrayBuffer()`d: the point is to stop *while* streaming,
+ * not to notice afterwards. The reader is cancelled on overflow so the peer
+ * stops sending instead of filling a socket buffer we have abandoned.
+ */
+export async function readCappedBody(
+  body: ReadableStream<Uint8Array>,
+  limit: number,
+): Promise<Uint8Array> {
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value) continue;
+    total += value.length;
+    if (total > limit) {
+      await reader.cancel().catch(() => {});
+      throw new Error(
+        `The image is larger than ${formatBytes(limit)}; refusing to read it.`,
+      );
+    }
+    chunks.push(value);
+  }
+
+  const bytes = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return bytes;
+}
+
 /** Sats rendered at the precision the daemon bills at. */
 export function formatSats(sats: number | undefined): string {
   if (sats === undefined) return "price unknown";

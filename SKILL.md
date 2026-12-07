@@ -239,7 +239,15 @@ error.
 No API key is attached unless `--client` asks for one: the daemon pays the
 provider node from its own provider key, and a client key would move the charge
 onto that client's balance instead. Use `routstrd balance --api-keys` to see
-those balances.
+those balances. The client key travels as `x-api-key`, not as
+`Authorization: Bearer` — a remote daemon's NIP-98 signature owns that header,
+and a Bearer token written there would be replaced silently, leaving the charge
+on the daemon wallet instead of the client you named.
+
+An image the provider returns as a URL is fetched over http(s) only and capped
+at 64 MB (read in chunks, so an endless stream is cut off rather than buffered);
+loopback and private addresses are allowed, because a provider node you run
+yourself answers with its own local URL.
 
 A prompt of `-` reads stdin, so a long prompt can survive shell quoting:
 

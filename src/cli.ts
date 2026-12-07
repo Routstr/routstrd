@@ -109,8 +109,10 @@ import {
   formatFromExtension,
   formatSats,
   isStdoutOutput,
+  MAX_IMAGE_BYTES,
   outputPaths,
   parseImagesResponse,
+  readCappedBody,
   satsPerImage,
   selectDefaultImageModel,
   sizeWarnings,
@@ -1778,6 +1780,15 @@ async function readImagePrompt(parts: string[] | undefined): Promise<string> {
  * own stored provider key, and a client key only moves the charge onto that
  * client's balance — which is not what someone typing `routstrd image` on their
  * own machine is asking for. `--client` opts in, by id, name, or full key.
+ *
+ * The key travels as `x-api-key`, never as `Authorization: Bearer`: against a
+ * remote daemon `callDaemonUrl` signs the request with NIP-98 and *sets* the
+ * Authorization header, so a Bearer token written here would be silently
+ * replaced — the request would still succeed, billed to the daemon wallet
+ * instead of the client the caller named. The ingress reads either form
+ * (`getClientIdFromRequest` prefers a Bearer token, then `x-api-key`), so the
+ * separate header coexists with the signature. The CLI cannot see that header
+ * swap: it happens below it.
  */
 async function imageRequestHeaders(options: {
   client?: string;
@@ -1789,7 +1800,7 @@ async function imageRequestHeaders(options: {
   if (!options.client) return headers;
 
   if (options.client.startsWith("sk-")) {
-    headers.Authorization = `Bearer ${options.client}`;
+    headers["x-api-key"] = options.client;
     return headers;
   }
 
@@ -1816,7 +1827,7 @@ async function imageRequestHeaders(options: {
     process.exit(1);
   }
 
-  headers.Authorization = `Bearer ${match.apiKey}`;
+  headers["x-api-key"] = match.apiKey;
   return headers;
 }
 
@@ -1852,13 +1863,45 @@ async function lookupImageUsage(
   return undefined;
 }
 
-/** Fetch an image the provider returned as a URL instead of inline base64. */
+/**
+ * Fetch an image the provider returned as a URL instead of inline base64.
+ *
+ * The URL comes from the provider node, not from this process, so it is bounded:
+ * http(s) only, and the body is read in chunks against `MAX_IMAGE_BYTES` rather
+ * than `arrayBuffer()`d on trust — a node (or whatever it redirects to) that
+ * streams until memory runs out would otherwise take the CLI with it. Loopback
+ * and private addresses are deliberately *not* refused: a user running their own
+ * provider node is exactly the case that hands back `http://127.0.0.1:...`.
+ */
 async function fetchImageBytes(url: string): Promise<Uint8Array> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`The provider returned an image URL that is not a URL: ${url}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Refusing to fetch the image from ${parsed.protocol} URL: only http(s) is supported.`,
+    );
+  }
+
   const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
   if (!response.ok) {
     throw new Error(`Fetching ${url} failed: HTTP ${response.status}`);
   }
-  return new Uint8Array(await response.arrayBuffer());
+
+  // A declared length over the cap is refused before reading a byte of body.
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(
+      `The image at ${url} is ${formatBytes(declared)}, over the ${formatBytes(MAX_IMAGE_BYTES)} limit.`,
+    );
+  }
+
+  if (!response.body) return new Uint8Array();
+  return readCappedBody(response.body, MAX_IMAGE_BYTES);
 }
 
 program
@@ -2015,12 +2058,18 @@ program
      * accepts it — what an upstream takes is not knowable locally. A 400/422 is
      * unambiguous and unbilled, so one retry turns a provider-schema mismatch
      * into an image instead of an error; `--json` reports what was sent.
+     *
+     * The payload is typed `unknown` on purpose: `callDaemon` answers with
+     * routstrd's management envelope `{output, error}`, but `/v1/...` is the
+     * inference proxy, which pipes the provider node's body through untouched.
+     * Reading it as `CommandResponse` would compile and be wrong, so the type
+     * stops here rather than pretending the two shapes are the same.
      */
     const send = async (
       requestBody: Record<string, unknown>,
     ): Promise<{ payload: unknown; sent: Record<string, unknown> }> => {
       try {
-        const payload = await callDaemon("/v1/images/generations", {
+        const payload: unknown = await callDaemon("/v1/images/generations", {
           method: "POST",
           body: requestBody,
           headers,
@@ -2039,7 +2088,7 @@ program
         console.error(
           `The provider rejected ${strippable.join(", ")} (${error.message}); retrying without ${strippable.length === 1 ? "it" : "them"}.`,
         );
-        const payload = await callDaemon("/v1/images/generations", {
+        const payload: unknown = await callDaemon("/v1/images/generations", {
           method: "POST",
           body: reduced,
           headers,

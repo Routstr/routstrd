@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { createServer } from "node:net";
 import { generateSecretKey, nip19 } from "nostr-tools";
 import { npubFromSecretKey } from "./utils/nip98";
 import {
@@ -1185,7 +1186,9 @@ describe("routstrd image", () => {
       output_format: "webp",
     });
     expect(request?.headers.get("x-routstr-provider")).toBe("https://routstr.otrta.me/");
-    expect(request?.headers.get("authorization")).toBe("Bearer sk-test-key");
+    // Not `Authorization`: a remote daemon's NIP-98 signature sets that header,
+    // and writing a Bearer token here would be replaced without a word.
+    expect(request?.headers.get("x-api-key")).toBe("sk-test-key");
 
     const written = readdirSync(dir).filter((name) => name.endsWith(".webp")).sort();
     expect(written).toHaveLength(2);
@@ -1319,6 +1322,98 @@ describe("routstrd image", () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("A prompt is required");
     expect(result.requests).toEqual([]);
+  });
+
+  test("keeps the client key when NIP-98 takes the Authorization header", async () => {
+    // A remote daemon is signed with NIP-98, which *sets* Authorization inside
+    // callDaemonUrl. A Bearer client key would be silently dropped there and the
+    // charge would land on the daemon wallet instead of the named client.
+    const dir = makeTempDir();
+    const result = await runAgainstProxy(
+      ["image", "a cat", "--client", "pi-agent", "-o", join(dir, "cat.png")],
+      imageProxy(),
+      { config: { nsec: nip19.nsecEncode(generateSecretKey()) } },
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.headers.get("authorization")).toStartWith("Nostr ");
+    expect(request?.headers.get("x-api-key")).toBe("sk-test-key");
+  });
+
+  test("fetches an image the provider returns as a URL", async () => {
+    const dir = makeTempDir();
+    const png = Buffer.from("url-png-bytes");
+    const imageServer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response(png, { headers: { "content-type": "image/png" } }),
+    });
+    try {
+      const result = await runAgainstProxy(
+        ["image", "a cat", "-o", join(dir, "cat.png")],
+        (request) => {
+          if (request.path === "/models") return Response.json({ output: IMAGE_CATALOG });
+          if (request.path === "/usage") return Response.json(imageUsage("z-image-turbo"));
+          if (request.path === "/v1/images/generations") {
+            return Response.json({ created: 1, data: [{ url: `${imageServer.url}cat.png` }] });
+          }
+          return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+        },
+      );
+
+      expect(result.exitCode).toBe(0);
+      expect(readFileSync(join(dir, "cat.png"))).toEqual(png);
+    } finally {
+      imageServer.stop(true);
+    }
+  });
+
+  test("refuses an image URL it will not fetch", async () => {
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(makeTempDir(), "cat.png")],
+      (request) => {
+        if (request.path === "/models") return Response.json({ output: IMAGE_CATALOG });
+        if (request.path === "/v1/images/generations") {
+          return Response.json({ created: 1, data: [{ url: "file:///etc/passwd" }] });
+        }
+        return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+      },
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("only http(s) is supported");
+  });
+
+  test("refuses an image URL that declares itself too large", async () => {
+    // A raw socket, because Bun rewrites `content-length` for an empty Response:
+    // the point here is a peer that *declares* 96 MB, and the CLI must refuse on
+    // the header alone, before it reads a byte.
+    const big = createServer((socket) => {
+      socket.end("HTTP/1.1 200 OK\r\nContent-Length: 100663296\r\n\r\n");
+    });
+    await new Promise<void>((resolve) => big.listen(0, "127.0.0.1", resolve));
+    const port = (big.address() as { port: number }).port;
+    try {
+      const result = await runAgainstProxy(
+        ["image", "a cat", "-o", join(makeTempDir(), "cat.png")],
+        (request) => {
+          if (request.path === "/models") return Response.json({ output: IMAGE_CATALOG });
+          if (request.path === "/v1/images/generations") {
+            return Response.json({
+              created: 1,
+              data: [{ url: `http://127.0.0.1:${port}/cat.png` }],
+            });
+          }
+          return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+        },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("over the 64.0 MB limit");
+    } finally {
+      big.close();
+    }
   });
 
   test("warns about a resolution the model does not advertise", async () => {
