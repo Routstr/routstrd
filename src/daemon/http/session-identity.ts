@@ -1,5 +1,3 @@
-import type { UsageTrackingDriver } from "@routstr/sdk";
-
 const SESSION_HEADERS = [
   "x-session-id", "session-id", "session_id", "x-session-affinity", "x-opencode-session",
 ];
@@ -17,19 +15,4 @@ export function readSessionIdentity(headers: Readonly<Record<string, string>>, b
   }
   // Bound the value persisted in accounting, not the caller's request.
   return candidates.find((value): value is string => typeof value === "string" && value.length > 0 && value.length <= 256 && !/[\x00-\x1f\x7f]/.test(value));
-}
-
-/** Bind only this request's append calls; delegate query/maintenance APIs unchanged. */
-export function withSessionIdentity(driver: UsageTrackingDriver | undefined, sessionId: string | undefined): UsageTrackingDriver | undefined {
-  if (!driver || !sessionId) return driver;
-  return {
-    migrate: () => driver.migrate(),
-    append: entry => driver.append({ ...entry, sessionId }),
-    appendMany: entries => driver.appendMany(entries.map(entry => ({ ...entry, sessionId }))),
-    list: options => driver.list(options),
-    count: options => driver.count(options),
-    aggregate: options => driver.aggregate(options),
-    deleteOlderThan: timestamp => driver.deleteOlderThan(timestamp),
-    clear: () => driver.clear(),
-  };
 }

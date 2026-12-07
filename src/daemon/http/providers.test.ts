@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "events";
-import { createSdkStore } from "@routstr/sdk";
+import { createSdkStore } from "@routstr/sdk/bun";
 import {
   createMemoryDriver,
   createShardedDiscoveryAdapter,
@@ -227,10 +227,13 @@ function makeDeps(overrides: {
   providers?: ReviewFixture[];
   reviews?: ReviewEntry[];
   state?: Record<string, unknown>;
+  tee?: { mode: "required"; pin: string };
   reachability?: {
     lastModelsUpdate: Record<string, number>;
     modelsFromAllProviders: Record<string, unknown[]>;
   };
+  refreshProvidersAndModels?: () => Promise<void>;
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
 }) {
   const baseUrlsList = overrides.baseUrlsList ?? [PROVIDER_A, PROVIDER_B];
   const providers = overrides.providers ?? [
@@ -254,6 +257,12 @@ function makeDeps(overrides: {
     store,
     discoveryAdapter: adapter,
     modelManager,
+    ...(overrides.refreshProvidersAndModels ? { refreshProvidersAndModels: overrides.refreshProvidersAndModels } : {}),
+    ...(overrides.primeEnclavaProviders ? { primeEnclavaProviders: overrides.primeEnclavaProviders } : {}),
+    ...(overrides.tee ? {
+      refundClient: { getEnclavaMode: () => overrides.tee!.mode },
+      enclavaPins: [{ origin: new URL(overrides.tee.pin).origin }],
+    } : {}),
   } as any);
   return { handler, store, adapter, modelManager };
 }
@@ -626,6 +635,16 @@ describe("POST /providers/enable (review labels)", () => {
     ],
   };
 
+  it("reports an enabled unpinned provider as TEE-ineligible in required mode", async () => {
+    const { handler } = makeDeps({ tee: { mode: "required", pin: PROVIDER_A } });
+    const res = await call(handler, "POST", "/providers/enable", { indices: [2] });
+    const out = res.json().output;
+    expect(out.enabled).toEqual([PROVIDER_B]);
+    expect(out.enabledButIneligible).toEqual([PROVIDER_B]);
+    expect(out.message).toContain("enabled but not eligible");
+    expect(out.message).not.toContain("currently enabled");
+  });
+
   it("opts the label into the policy and enables matching providers", async () => {
     const { handler, adapter, modelManager } = makeDeps(sandboxFixture);
     // Sandbox is disabled by default.
@@ -897,5 +916,27 @@ describe("wallet errors", () => {
     const res = await call(handler, "GET", "/wallet/receive/bolt11/missing");
     expect(res.status).toBe(404);
     expect(res.json()).toEqual({ error: "Mint quote not found" });
+  });
+});
+
+describe("GET /providers?refresh=true", () => {
+  it("primes pinned identities with force; a plain read does neither", async () => {
+    const primed: (boolean | undefined)[] = [];
+    let refreshed = 0;
+    const { handler } = makeDeps({
+      refreshProvidersAndModels: async () => {
+        refreshed += 1;
+      },
+      primeEnclavaProviders: async (force?: boolean) => {
+        primed.push(force);
+      },
+    });
+    expect((await call(handler, "GET", "/providers")).status).toBe(200);
+    expect(refreshed).toBe(0);
+    expect(primed).toEqual([]);
+
+    expect((await call(handler, "GET", "/providers?refresh=true")).status).toBe(200);
+    expect(refreshed).toBe(1);
+    expect(primed).toEqual([true]);
   });
 });

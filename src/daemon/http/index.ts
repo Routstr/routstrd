@@ -1,26 +1,43 @@
-import { readSessionIdentity, withSessionIdentity } from "./session-identity";
+import { readSessionIdentity } from "./session-identity";
+import {
+  EnclavaTrustChangedError,
+  sameEnclavaTrust,
+  switchTeeMode,
+  teeSurface,
+  isTeeEligible,
+  TEE_MODES,
+  type EnclavaLoadedTrust,
+  type TeeMode,
+  type TeeSurface,
+} from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { createHash, randomBytes } from "crypto";
 import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
+import { StringDecoder } from "node:string_decoder";
 import {
+  checkEnclavaPinListing,
+  type EnclavaProviderPin,
   routeRequests,
   beginRequestLifecycle,
   shouldTrackRequestLifecycle,
-  InsufficientBalanceError,
+  isEnclavaNotEligibleError,
+  isEnclavaPrewriteError,
+  isInsufficientBalanceError,
+  isProviderTopUpUnresolvedError,
   ProviderManager,
-} from "@routstr/sdk";
-import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk";
+} from "@routstr/sdk/bun";
+import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
 import type { RoutstrdConfig } from "../../utils/config";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
 import { logger, oneLine } from "../../utils/logger";
 import { VERSION } from "../../version";
-import type { ClientMode } from "../../utils/config";
+import { MissingEnclavaPinsError, type ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
-import { loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
+import { ConfigUnreadableError, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
 import {
   WalletHttpError,
   type WalletClient,
@@ -30,8 +47,16 @@ import {
 import { receiveCashuToken } from "../wallet";
 import { inspectParkedTokens, recoverParkedTokens } from "../wallet/parked-tokens";
 import { getClientsFromStore } from "../../utils/clients";
-import { getUsageSummary, parseTimeWindow } from "./usage-summary";
+import { getTimeWindowStart, getUsageSummary, parseTimeWindow } from "./usage-summary";
+import { createUsageCalendar } from "./usage-calendar";
 import { applyDefaultOutputTokenLimit } from "./request-body";
+import {
+  declaredBodyBytes,
+  isRequestBodyTooLarge,
+  RequestBodyTooLargeError,
+  resolveMaxRequestBytes,
+  sendRequestBodyTooLarge,
+} from "./request-body-limit";
 import { collapseDuplicatedV1, ensureV1Prefix } from "./request-path";
 import {
   CONFIDENTIAL_OPT_IN_HEADER,
@@ -75,8 +100,17 @@ type WalletStatusOutput = {
   walletState: WalletRuntimeState;
   balances?: Record<string, number>;
   mode: ClientMode;
+  /** Enclava routing policy. Additive: existing keys are unchanged. */
+  tee: TeeSurface;
   error?: string;
 };
+
+/**
+ * One transition at a time. Chained on a module-level promise so two CLI
+ * invocations serialize, and the chain always
+ * stays resolved so one refusal cannot wedge later switches.
+ */
+let teeTransition: Promise<unknown> = Promise.resolve();
 
 type DaemonDeps = {
   provider: string | null;
@@ -108,6 +142,18 @@ type DaemonDeps = {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: ClientMode;
   /** Nostr hex pubkey for routstr review/audit events (kind 38425). */
@@ -117,6 +163,16 @@ type DaemonDeps = {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
+  /** Loaded trust pins; absent when no pins are configured. */
+  enclavaPins?: readonly EnclavaProviderPin[];
+  /** The identity-only trust spec this process loaded at startup. */
+  enclavaTrustSpec?: EnclavaLoadedTrust;
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
 };
 
 /**
@@ -141,17 +197,41 @@ function generateApiKey(): string {
   return `sk-${bytes.toString("hex")}`;
 }
 
-async function readBody(req: IncomingMessage): Promise<string> {
+async function readBody(req: IncomingMessage, maxBytes: number): Promise<string> {
+  // The declared length is checked before a byte is buffered, so an oversized
+  // upload is refused without reading it. Chunked uploads declare no length,
+  // so the same cap is enforced per chunk below.
+  const declared = declaredBodyBytes(req);
+  if (declared !== undefined && declared > maxBytes) {
+    throw new RequestBodyTooLargeError(maxBytes);
+  }
+
   return new Promise((resolve, reject) => {
     let data = "";
+    const decoder = new StringDecoder("utf8");
+    let received = 0;
     const cleanup = () => {
       req.removeListener("data", onData);
       req.removeListener("end", onEnd);
       req.removeListener("error", onError);
       req.removeListener("aborted", onAborted);
     };
-    const onData = (chunk: Buffer | string) => { data += chunk.toString(); };
-    const onEnd = () => { cleanup(); resolve(data); };
+    const onData = (chunk: Buffer | string) => {
+      // Count wire bytes, not the decoded string length: a multi-byte character
+      // spans several bytes, and the node's cap counts bytes.
+      received += typeof chunk === "string" ? Buffer.byteLength(chunk) : chunk.byteLength;
+      if (received > maxBytes) {
+        cleanup();
+        // Stop reading rather than buffer the rest: the caller is refused, so
+        // the remaining bytes are dead weight on this connection's memory.
+        req.pause();
+        reject(new RequestBodyTooLargeError(maxBytes));
+        return;
+      }
+      // A UTF-8 character can span buffers. Preserve pending bytes until the next chunk.
+      data += typeof chunk === "string" ? decoder.end() + chunk : decoder.write(chunk);
+    };
+    const onEnd = () => { cleanup(); resolve(data + decoder.end()); };
     const onError = (error: Error) => { cleanup(); reject(error); };
     const onAborted = () => onError(new Error("Request aborted."));
     if (req.aborted) { onAborted(); return; }
@@ -164,8 +244,9 @@ async function readBody(req: IncomingMessage): Promise<string> {
 
 async function readJsonBody(
   req: IncomingMessage,
+  maxBytes: number,
 ): Promise<Record<string, unknown>> {
-  const bodyText = await readBody(req);
+  const bodyText = await readBody(req, maxBytes);
   if (!bodyText) {
     return {};
   }
@@ -174,6 +255,16 @@ async function readJsonBody(
     return JSON.parse(bodyText) as Record<string, unknown>;
   } catch {
     throw new WalletHttpError(400, "Invalid JSON body.");
+  }
+}
+
+function parseSummaryTimeZone(url: URL): string | undefined {
+  const requested = url.searchParams.get("timezone")?.trim();
+  if (!requested) return undefined;
+  try {
+    return new Intl.DateTimeFormat("en-US", { timeZone: requested }).resolvedOptions().timeZone;
+  } catch {
+    throw new WalletHttpError(400, "Invalid 'timezone': expected an IANA timezone.");
   }
 }
 
@@ -264,7 +355,31 @@ function respondWithError(
     return;
   }
 
+  if (isRequestBodyTooLarge(error)) {
+    sendRequestBodyTooLarge(res, error);
+    return;
+  }
+
+  // Admin and /version handlers re-read config.json per request. An unreadable
+  // file is a server-side fault, not a caller error: say so, with the path,
+  // rather than a bare 500 that reads like a handler bug.
+  if (error instanceof ConfigUnreadableError) {
+    sendJson(res, 500, { error: error.message, error_type: "config_unreadable", path: error.path });
+    return;
+  }
+
   sendJson(res, fallbackStatus, { error: toErrorMessage(error) });
+}
+
+/** The 500 answer for a route that reported failures as a plain string. */
+function respondRouteFailure(res: ServerResponse, error: unknown): void {
+  if (isRequestBodyTooLarge(error)) {
+    sendRequestBodyTooLarge(res, error);
+    return;
+  }
+
+  res.writeHead(500, { "Content-Type": "application/json" });
+  res.end(JSON.stringify({ error: String(error) }));
 }
 
 async function respond(
@@ -362,6 +477,8 @@ type ProviderRow = {
   lastModelFetchAt: number | null;
   modelCount: number;
   unreachableReason?: string;
+  tee: boolean;
+  teeEligible: boolean;
 };
 
 /**
@@ -414,10 +531,15 @@ function buildProviderRows(deps: DaemonDeps): ProviderRow[] {
     modelsFromAllProviders: deps.discoveryAdapter.getCachedModels(),
   });
 
+  const mode = currentTeeMode(deps);
+  const pinned = pinnedTeeOrigins(deps);
   const rows = baseUrlsList.map((baseUrl, discoveryIndex) => {
+    const tee = pinned.includes(safeOrigin(baseUrl) ?? "");
     const verdict = reachability[discoveryIndex];
     return {
       baseUrl,
+      tee,
+      teeEligible: isTeeEligible(mode, tee),
       disabled: inSet(disabledProviders, baseUrl),
       manuallyDisabled: inSet(manuallyDisabled, baseUrl),
       manuallyEnabled: inSet(manuallyEnabled, baseUrl),
@@ -455,10 +577,88 @@ function providerIndexRange(rows: ProviderRow[]): string {
   return rows.length === 0 ? "none — no providers discovered" : `1-${rows.length}`;
 }
 
+function currentTeeMode(deps: DaemonDeps): TeeMode {
+  return deps.refundClient?.getEnclavaMode?.() ?? "off";
+}
+
+function pinnedTeeOrigins(deps: DaemonDeps): string[] {
+  return (deps.enclavaPins ?? []).map((pin) => pin.origin);
+}
+
+/** The `tee` block /status and /providers share. */
+function currentTeeSurface(deps: DaemonDeps): TeeSurface {
+  const origins: readonly string[] = deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? [];
+  return teeSurface(currentTeeMode(deps), pinnedTeeOrigins(deps),
+    origins.map(safeOrigin).filter((o): o is string => !!o));
+}
+
+function safeOrigin(baseUrl: string): string | undefined {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Adapter wiring for one mode transition; the transition itself is pure. */
+function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
+  let persist = deps.persistTeeMode;
+  if (!persist) {
+    // Use the current file, not startup trust, for the config we will write.
+    // The read, switch and atomic save are synchronous within one transition.
+    try {
+      const config = loadDaemonConfigSync();
+      if (mode === "required") {
+        const diskTrust = {
+          pins: config.enclava?.pins ?? [],
+          ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
+        };
+        if (!diskTrust.pins.length) {
+          throw new MissingEnclavaPinsError("required mode needs pins in config.json");
+        }
+        // The transport, pins and verifier were built at startup. A file that
+        // now names a different pin or verifier would be persisted as
+        // `required` while this process keeps serving the old trust, and the
+        // next start may refuse it. Compare before changing anything.
+        if (!sameEnclavaTrust(deps.enclavaTrustSpec, diskTrust)) {
+          throw new EnclavaTrustChangedError();
+        }
+      }
+      persist = (next) => saveDaemonConfig({ ...config, enclava: { ...config.enclava, mode: next } });
+    } catch (error) {
+      const cause = error instanceof ConfigUnreadableError ? error.cause : error;
+      if (mode === "required" && cause instanceof MissingEnclavaPinsError) {
+        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_trust", mode } };
+      }
+      if (mode === "required" && cause instanceof EnclavaTrustChangedError) {
+        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_restart", mode } };
+      }
+      return { status: 500, payload: { error: toErrorMessage(error), error_type: "tee_persist_failed", mode: deps.refundClient.getEnclavaMode() } };
+    }
+  }
+  return switchTeeMode({
+    mode,
+    force,
+    pins: deps.enclavaPins ?? [],
+    hasTransport: !!deps.enclavaPins,
+    manuallyDisabled: (deps.discoveryAdapter.getManuallyDisabledProviders?.() ?? []) as string[],
+    manuallyEnabled: (deps.discoveryAdapter.getManuallyEnabledProviders?.() ?? []) as string[],
+    setManuallyEnabled: (origins) => {
+      deps.discoveryAdapter.setManuallyEnabledProviders?.(origins);
+      deps.store.getState().setManuallyEnabledProviders(origins);
+    },
+    verify: (pin) => checkEnclavaPinListing(deps.modelManager, pin),
+    currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
+    setMode: (next) => deps.refundClient.setEnclavaMode(next),
+    persist,
+  });
+}
+
 async function buildStatusOutput(
   deps: DaemonDeps,
 ): Promise<WalletStatusOutput> {
   const mode = getCurrentMode(deps);
+  const tee = currentTeeSurface(deps);
 
   try {
     const walletState = await deps.walletClient.getStatus();
@@ -468,6 +668,7 @@ async function buildStatusOutput(
         wallet: "recovering",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -477,6 +678,7 @@ async function buildStatusOutput(
         wallet: "error",
         walletState,
         mode,
+        tee,
         error: getWalletStateMessage(walletState),
       };
     }
@@ -488,6 +690,7 @@ async function buildStatusOutput(
       walletState,
       balances,
       mode,
+      tee,
     };
   } catch (error) {
     return {
@@ -495,6 +698,7 @@ async function buildStatusOutput(
       wallet: "error",
       walletState: "ERROR",
       mode,
+      tee,
       error: toErrorMessage(error),
     };
   }
@@ -612,6 +816,18 @@ export function createDaemonRequestHandler(deps: {
     autoModelPath?: boolean,
     candidatesOnly?: boolean,
   ) => Promise<any>;
+  /** Which tier supplies a model's routing: local policy, local opt-out, advertiser, or none. */
+  getModelPathPolicySource?: (
+    modelId: string,
+  ) => { source: "local" | "nostr" | "unpinned" | "none"; policy?: unknown };
+  /**
+   * Write the node's own model-path document. `{}` with no options clears it;
+   * `merge` keeps entries not named, `remove` drops the named models.
+   */
+  setLocalModelPaths?: (
+    models: Record<string, unknown>,
+    options?: { merge?: boolean; remove?: readonly string[] },
+  ) => Promise<unknown>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -619,6 +835,12 @@ export function createDaemonRequestHandler(deps: {
    * (responses) to inject when the client omits one.
    */
   maxTokens: number;
+  /**
+   * Largest request body the ingress will buffer, in bytes. Defaults to
+   * 20 MiB to match routstr-core's `max_request_body_bytes`; see
+   * request-body-limit.ts for why the ingress enforces it too.
+   */
+  maxRequestBytes?: number;
   /**
    * SDK automatic DeepSeek V4.1 Flash model-path selection, as of daemon
    * startup. The running value lives in the handler's `settings` holder, so
@@ -643,6 +865,16 @@ export function createDaemonRequestHandler(deps: {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
+  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  primeEnclavaProviders?: (force?: boolean) => Promise<void>;
+  /** Loaded trust pins; absent when no pins are configured. */
+  enclavaPins?: readonly EnclavaProviderPin[];
+  /** The identity-only trust spec this process loaded at startup. */
+  enclavaTrustSpec?: EnclavaLoadedTrust;
+  /** Discovery origins the daemon currently considers routable. */
+  enclavaOrigins?: () => readonly string[];
+  /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
+  persistTeeMode?: (mode: TeeMode) => void;
   /** Reads the cached update state for GET /version; defaults to the on-disk cache. */
   loadUpdateState?: () => UpdateState | null;
   updateChecksEnabled?: () => boolean;
@@ -652,6 +884,9 @@ export function createDaemonRequestHandler(deps: {
   // routeRequests below), so persisting a new value applies it to the next
   // request — unlike `mode`, which stays startup-only in `deps`.
   const settings = { autoModelPath: deps.autoModelPath === true };
+  // Resolved once: the cap is startup configuration, and re-parsing it per
+  // request would only add work to the hot path.
+  const maxRequestBytes = resolveMaxRequestBytes(deps.maxRequestBytes);
 
   const recoverRefundTokens = () =>
     recoverParkedTokens(deps.refundClient, deps.storageAdapter, {
@@ -697,6 +932,27 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
+    // Refuse an oversized upload before any route work: a declared length over
+    // the cap needs no routing decision, lifecycle row, or payment to reject.
+    // Every route is covered — wallet/admin bodies are as large as the caller
+    // chooses. A chunked upload declares nothing and is caught per chunk in
+    // readBody instead.
+    //
+    // This runs before the content-type check below: a refused upload is left
+    // unread by design, so answering 413 (which closes the connection) is the
+    // cheaper verdict for a known-oversized body than 415, which holds the
+    // unread body on an open keep-alive connection.
+    if (req.method === "POST") {
+      const declared = declaredBodyBytes(req);
+      if (declared !== undefined && declared > maxRequestBytes) {
+        logger.warn(
+          `[daemon] Rejecting ${req.url ?? "request"}: declared body of ${declared} bytes exceeds the ${maxRequestBytes} byte limit`,
+        );
+        sendRequestBodyTooLarge(res, new RequestBodyTooLargeError(maxRequestBytes));
+        return;
+      }
+    }
+
     if (
       req.method === "POST" &&
       (req.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase() !== "application/json"
@@ -726,8 +982,16 @@ export function createDaemonRequestHandler(deps: {
     // cache on its own schedule, so CLI/TUI clients just read it.
     if (req.method === "GET" && url.pathname === "/version") {
       const state = (deps.loadUpdateState ?? readUpdateState)();
-      const enabled = (deps.updateChecksEnabled ??
-        (() => loadDaemonConfigSync().updateCheck !== false))();
+      let enabled: boolean;
+      try {
+        enabled = (deps.updateChecksEnabled ??
+          (() => loadDaemonConfigSync().updateCheck !== false))();
+      } catch (error) {
+        // Not inside respond(); without this an unreadable config.json would
+        // escape the handler instead of answering.
+        respondWithError(res, error);
+        return;
+      }
       sendJson(res, 200, {
         output: {
           version: VERSION,
@@ -771,7 +1035,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/unlock") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const passphrase = getRequiredStringField(body, "passphrase");
         const message = await deps.walletClient.unlock(passphrase);
         const state = await deps.walletClient.getStatus();
@@ -795,12 +1059,27 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
+    if (req.method === "GET" && url.pathname === "/wallet/payment-stats") {
+      await respond(res, async () => {
+        const timeZone = parseSummaryTimeZone(url);
+        if (!deps.walletClient.getCashuPaymentStats) {
+          throw new WalletHttpError(501, "Payment stats are not supported by this wallet client.");
+        }
+        const window = parseTimeWindow(url.searchParams.get("window"));
+        const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10) || 0;
+        const now = Date.now();
+        const start = getTimeWindowStart(window, now, tz, timeZone ? createUsageCalendar(timeZone) : undefined);
+        return { output: { ...await deps.walletClient.getCashuPaymentStats(start, now), window, start: start ?? null } };
+      });
+      return;
+    }
+
     if (req.method === "POST" && url.pathname === "/wallet/sweep-offline") {
       await respond(res, async () => {
         if (!deps.walletClient.sweepOfflineSends) {
           throw new WalletHttpError(501, "Offline sweeps are not supported by this wallet client.");
         }
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (body.minAgeMs !== undefined &&
             (typeof body.minAgeMs !== "number" || !Number.isSafeInteger(body.minAgeMs) || body.minAgeMs < 0)) {
           throw new WalletHttpError(400, "'minAgeMs' must be a non-negative safe integer.");
@@ -837,7 +1116,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (Object.hasOwn(body, "includeOffline")) {
           throw new WalletHttpError(400, "Cleanup never reclaims offline sends; use /wallet/sweep-offline with explicit confirmation.");
         }
@@ -864,7 +1143,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         if (
           body.timeoutMs !== undefined &&
           (typeof body.timeoutMs !== "number" ||
@@ -895,7 +1174,7 @@ export function createDaemonRequestHandler(deps: {
           );
         }
 
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const operationIds = optionalStringArrayField(body, "operationIds");
         if (body.includeFailed === true && !operationIds?.length) {
           throw new WalletHttpError(
@@ -938,7 +1217,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/receive/cashu") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const token = getRequiredStringField(body, "token");
         return {
           output: await receiveCashuToken(deps.walletClient, token),
@@ -949,7 +1228,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/receive/bolt11") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const mintUrl = optionalStringField(body, "mintUrl");
         const { invoice, operationId } = await deps.walletClient.receiveBolt11(
@@ -974,7 +1253,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/send/cashu") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const mintUrl = optionalStringField(body, "mintUrl");
         if (body.offline !== undefined && typeof body.offline !== "boolean") {
@@ -1024,7 +1303,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/send/bolt11") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const invoice = getRequiredStringField(body, "invoice");
         const mintUrl = optionalStringField(body, "mintUrl");
         const message = await deps.walletClient.sendBolt11(invoice, mintUrl);
@@ -1052,7 +1331,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const message = await deps.walletClient.addMint(mintUrl);
         return { output: { message, url: mintUrl } };
@@ -1062,7 +1341,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints/info") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const info = await deps.walletClient.getMintInfo(mintUrl);
         return { output: { url: mintUrl, info } };
@@ -1080,7 +1359,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/mints/default") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "url");
         const message = await deps.walletClient.setDefaultMint(mintUrl);
         return { output: { message, url: mintUrl } };
@@ -1140,7 +1419,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/wallet/npc/username") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const username = getRequiredStringField(body, "username");
         const confirm = body.confirm === true;
         const result = await deps.walletClient.setNpcUsername(username, confirm);
@@ -1199,7 +1478,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/connect") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const connectionString = getRequiredStringField(body, "connectionString");
 
         // Reload config and set NWC connection
@@ -1246,7 +1525,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/fund") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const amount = getRequiredPositiveNumberField(body, "amount");
         const result = await deps.walletAdapter.fundFromNWC(amount);
         if (!result.success) {
@@ -1269,7 +1548,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/nwc/auto-refill") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const enabled = body.enabled === true || body.enabled === "true";
 
         const config = await loadDaemonConfig();
@@ -1322,7 +1601,7 @@ export function createDaemonRequestHandler(deps: {
     // The job re-reads this on every tick, so no daemon restart is needed.
     if (req.method === "POST" && url.pathname === "/settings/auto-refresh") {
       await respond(res, async () => {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const enabled = body.enabled === true || body.enabled === "true";
 
         const config = await loadDaemonConfig();
@@ -1360,7 +1639,7 @@ export function createDaemonRequestHandler(deps: {
 
       if (req.method === "POST") {
         await respond(res, async () => {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, maxRequestBytes);
           const enabled = body.enabled;
           // An explicit setting must not be guessable: a typo'd payload would
           // otherwise silently disable routing behaviour and answer 200.
@@ -1379,6 +1658,91 @@ export function createDaemonRequestHandler(deps: {
               message: `Auto model path ${enabled ? "enabled" : "disabled"}.`,
               autoModelPath: settings.autoModelPath,
               configured: enabled,
+            },
+          };
+        });
+        return;
+      }
+    }
+
+    // ── Local (identity-authored) model-path whitelist ────────────────
+    // Mirrors `providers enable|disable|nostr-sync`: the local tier is the
+    // operator's intent, the configured author's policy is the default. The
+    // GET view always reports the *effective* tier so "my list did nothing"
+    // and "there is no list" stay distinguishable.
+    if (url.pathname === "/model-paths/policy") {
+      if (req.method === "GET") {
+        await respond(res, async () => {
+          const modelId = url.searchParams.get("model");
+          if (!modelId) throw new WalletHttpError(400, "'model' is required.");
+          if (!deps.getModelPathPolicySource) {
+            throw new WalletHttpError(501, "This daemon does not support policy inspection.");
+          }
+          const { source, policy } = deps.getModelPathPolicySource(modelId);
+          return {
+            output: {
+              model: modelId,
+              source,
+              local: source === "local" || source === "unpinned",
+              policy: policy ?? null,
+              identityConfigured: Boolean(
+                (deps.modelManager as any).getIdentityPubkey?.(),
+              ),
+            },
+          };
+        });
+        return;
+      }
+
+      if (req.method === "POST" || req.method === "PATCH") {
+        await respond(res, async () => {
+          const body = await readJsonBody(req, maxRequestBytes);
+          const models = body.models;
+          // An explicit write must not be guessable: a typo'd payload would
+          // otherwise silently clear every local override.
+          if (models === null || typeof models !== "object" || Array.isArray(models)) {
+            throw new WalletHttpError(400, "'models' must be an object.");
+          }
+          const mergeLocal = req.method === "PATCH";
+          const remove = body.remove;
+          if (
+            remove !== undefined &&
+            (!Array.isArray(remove) ||
+              remove.some((key) => typeof key !== "string" || !key.trim()))
+          ) {
+            throw new WalletHttpError(400, "'remove' must be an array of model ids.");
+          }
+          const removed = (remove ?? []) as string[];
+          if (mergeLocal && Object.keys(models).length === 0 && removed.length === 0) {
+            throw new WalletHttpError(
+              400,
+              "PATCH requires at least one model to set or remove.",
+            );
+          }
+          if (!deps.setLocalModelPaths) {
+            throw new WalletHttpError(501, "This daemon does not support local model paths.");
+          }
+          if (!(deps.modelManager as any).getIdentityPubkey?.()) {
+            throw new WalletHttpError(
+              409,
+              "No identity configured: set an nsec to author a local model-path whitelist.",
+            );
+          }
+          const applied = await deps.setLocalModelPaths(
+            models as Record<string, unknown>,
+            { merge: mergeLocal, remove: removed },
+          );
+          const cleared = Object.keys(models).length === 0 && removed.length === 0;
+          const removedOnly = removed.length > 0 && Object.keys(models).length === 0;
+          return {
+            output: {
+              message: cleared
+                ? "Local model paths cleared; the configured author's policy applies again."
+                : removedOnly
+                  ? "Local model path entries removed; the configured author's policy applies again."
+                  : "Local model paths saved.",
+              models: applied,
+              autoModelPath: settings.autoModelPath,
             },
           };
         });
@@ -1498,7 +1862,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/refund") {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "mintUrl");
 
         // Parked refund tokens are not in the store's pending buckets, so
@@ -1545,7 +1909,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/refund/xcashu") {
       try {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, maxRequestBytes);
         const mintUrl = getRequiredStringField(body, "mintUrl");
 
         // Same reasoning as POST /refund: parked refund tokens are not xcashu
@@ -1668,7 +2032,7 @@ export function createDaemonRequestHandler(deps: {
           baseUrl = url.searchParams.get("baseUrl") || undefined;
           mintUrl = url.searchParams.get("mintUrl") || undefined;
         } else {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, maxRequestBytes);
           baseUrl = getRequiredStringField(body, "baseUrl");
           mintUrl = body.mintUrl as string | undefined;
         }
@@ -1756,7 +2120,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/providers/disable") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
         const labels = (body.labels as string[] | undefined)
@@ -1893,15 +2257,54 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
+      return;
+    }
+
+    if (req.method === "GET" && url.pathname === "/providers/tee") {
+      const tee = currentTeeSurface(deps);
+      const identities = (deps.enclavaPins ?? []).map((pin) =>
+        checkEnclavaPinListing(deps.modelManager, pin),
+      );
+      sendJson(res, 200, { output: { ...tee, identities } });
+      return;
+    }
+
+    // Enclava routing policy. Changes which providers may be selected and
+    // nothing else: no socket, no appraisal, no spending effect. Every later
+    // request appraises its own socket; a PASS is socket-bound and cannot
+    // authorize later traffic.
+    if (req.method === "POST" && url.pathname === "/providers/tee") {
+      let body: Record<string, unknown>;
+      try {
+        body = await readJsonBody(req, maxRequestBytes);
+      } catch (error) {
+        respondWithError(res, error, 400);
+        return;
+      }
+      // Serialize validation, the local check and persistence with other switches.
+      const task = teeTransition.then(() => {
+        const mode = TEE_MODES.find((mode) => mode === body?.mode);
+        if (!mode) return {
+          status: 400,
+          payload: {
+            error: "mode must be one of off, auto, required, exclude",
+            error_type: "invalid_request_error",
+          },
+        };
+        return runTeeSwitch(deps, mode, body.force === true);
+      });
+      teeTransition = task.then(() => undefined, () => undefined);
+      const outcome = await task;
+      if ("warning" in outcome && outcome.warning) logger.warn(outcome.warning);
+      sendJson(res, outcome.status, outcome.payload);
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/providers/enable") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
         // Numeric targets are provider indices; everything else is a kind-38425
@@ -2009,6 +2412,10 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
+        // A newly enabled pinned origin must have its signed identity loaded
+        // before it can be selected; prime without touching a socket.
+        if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
+
         // Recompute the review verdict so a label-based enable takes effect
         // now rather than on the next scheduled review pass.
         const reviewed =
@@ -2022,7 +2429,18 @@ export function createDaemonRequestHandler(deps: {
         const effectiveDisabled = new Set<string>(deps.discoveryAdapter.getDisabledProviders());
         const enabled = toEnable.filter((url) => !effectiveDisabled.has(url));
         const remainingDisabled = toEnable.filter((url) => effectiveDisabled.has(url));
-        const parts = [`${enabled.length} targeted provider(s) currently enabled.`];
+        const pinned = pinnedTeeOrigins(deps);
+        const mode = currentTeeMode(deps);
+        const enabledButIneligible = enabled.filter((url) =>
+          !isTeeEligible(mode, pinned.includes(safeOrigin(url) ?? "")),
+        );
+        const eligibleEnabled = enabled.length - enabledButIneligible.length;
+        const parts = enabledButIneligible.length > 0
+          ? [`${enabledButIneligible.length} targeted provider(s) enabled but not eligible in TEE mode ${mode}.`]
+          : [`${eligibleEnabled} targeted provider(s) currently enabled.`];
+        if (enabledButIneligible.length > 0 && eligibleEnabled > 0) {
+          parts.push(`${eligibleEnabled} targeted provider(s) enabled and TEE-eligible.`);
+        }
         if (hasLabels) {
           parts.push(`Review-label opt-in requested: ${labels.join(", ")}. Manual overrides and default labels are preserved.`);
         }
@@ -2036,6 +2454,7 @@ export function createDaemonRequestHandler(deps: {
             output: {
               message: parts.join(" "),
               enabled,
+              ...(enabledButIneligible.length > 0 ? { enabledButIneligible } : {}),
               remainingDisabled,
               skipped: skippedIndices,
               matchedUrls: labelMatch?.matchedUrls ?? [],
@@ -2049,15 +2468,14 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
       return;
     }
 
     if (req.method === "POST" && url.pathname === "/providers/nostr-sync") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const indices = body.indices as number[] | undefined;
 
@@ -2165,8 +2583,7 @@ export function createDaemonRequestHandler(deps: {
           }),
         );
       } catch (error) {
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: String(error) }));
+        respondRouteFailure(res, error);
       }
       return;
     }
@@ -2201,7 +2618,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/clients/add") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const name = body.name as string | undefined;
         const explicitId = body.id as string | undefined;
@@ -2304,7 +2721,7 @@ export function createDaemonRequestHandler(deps: {
 
     if (req.method === "POST" && url.pathname === "/clients/delete") {
       try {
-        const bodyText = await readBody(req);
+        const bodyText = await readBody(req, maxRequestBytes);
         const body = bodyText ? JSON.parse(bodyText) : {};
         const id = body.id as string | undefined;
 
@@ -2368,6 +2785,10 @@ export function createDaemonRequestHandler(deps: {
         if (forceRefresh) {
           logger.log("Force-refreshing providers from Nostr and fetching models...");
           await deps.refreshProvidersAndModels();
+          // An explicit refresh is the operator saying the cached signed
+          // identity may be stale, so prime it again with force. Startup and
+          // the scheduled pass keep reusing cached evidence.
+          await deps.primeEnclavaProviders?.(true);
         }
 
         // Unreachable nodes are hidden unless the caller asks for the whole
@@ -2405,6 +2826,7 @@ export function createDaemonRequestHandler(deps: {
               // Nodes the filter dropped; zero when `all=true`.
               hiddenCount: rows.length - providers.length,
               includeUnreachable,
+              tee: currentTeeSurface(deps),
             },
           }),
         );
@@ -2590,18 +3012,7 @@ export function createDaemonRequestHandler(deps: {
       try {
         const tz = Number.parseInt(url.searchParams.get("tz") || "0", 10) || 0;
         const window = parseTimeWindow(url.searchParams.get("window"));
-        const requestedTimeZone = url.searchParams.get("timezone")?.trim();
-        let timeZone: string | undefined;
-        if (requestedTimeZone) {
-          try {
-            timeZone = new Intl.DateTimeFormat("en-US", {
-              timeZone: requestedTimeZone,
-            }).resolvedOptions().timeZone;
-          } catch {
-            sendJson(res, 400, { error: "Invalid 'timezone': expected an IANA timezone." });
-            return;
-          }
-        }
+        const timeZone = parseSummaryTimeZone(url);
         const npubFilter = url.searchParams.get("npub")?.trim();
         const clients = getClientsFromStore(deps.store);
         const clientFilter = npubFilter
@@ -2612,7 +3023,7 @@ export function createDaemonRequestHandler(deps: {
         const summary = await getUsageSummary(deps.usageTrackingDriver, clients, tz, clientFilter, window, timeZone);
         sendJson(res, 200, { output: summary });
       } catch (error) {
-        sendJson(res, 500, { error: toErrorMessage(error) });
+        respondWithError(res, error);
       }
       return;
     }
@@ -2720,6 +3131,14 @@ export function createDaemonRequestHandler(deps: {
     res.setHeader("x-routstr-sdk-request-id", lifecycle.requestId);
     const reqLogger = makeSdkLogger(`req:${lifecycle.requestId}`);
     let handedToSdk = false;
+    let attemptStarted = false;
+    const sdkLifecycle = {
+      ...lifecycle,
+      beginAttempt: (input: Parameters<typeof lifecycle.beginAttempt>[0]) => {
+        attemptStarted = true;
+        return lifecycle.beginAttempt(input);
+      },
+    };
     const finishLocal = async (httpStatus: number, errorMessage: string) => {
       const aborted = abortController.signal.aborted;
       await lifecycle.finish({ outcome: aborted ? "aborted" : "failed", httpStatus: aborted ? undefined : httpStatus, errorMessage: aborted ? "Request aborted." : errorMessage });
@@ -2727,8 +3146,17 @@ export function createDaemonRequestHandler(deps: {
 
     let requestBody: unknown = {};
     try {
-      requestBody = await readJsonBody(req);
+      requestBody = await readJsonBody(req, maxRequestBytes);
     } catch (error) {
+      // A chunked upload declares no length, so an oversized one is only
+      // detectable here — after the lifecycle row exists. Finish it as the
+      // 413 it is rather than the 400 path below, which would mislabel a
+      // size refusal as malformed JSON.
+      if (isRequestBodyTooLarge(error)) {
+        await finishLocal(413, error.message);
+        if (!res.destroyed) sendRequestBodyTooLarge(res, error);
+        return;
+      }
       await finishLocal(400, "Invalid JSON body.");
       if (res.destroyed) return;
       sendJson(res, 400, {
@@ -2849,7 +3277,7 @@ export function createDaemonRequestHandler(deps: {
 
       handedToSdk = true;
       const response = await (deps.routeRequests ?? routeRequests)({
-        lifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
+        lifecycle: sdkLifecycle, requestLifecycleDriver: deps.requestLifecycleDriver, signal: abortController.signal,
         modelId,
         requestBody,
         path: forwardedPath,
@@ -2857,19 +3285,17 @@ export function createDaemonRequestHandler(deps: {
         autoModelPath: settings.autoModelPath,
         ...(confidential ? { confidential } : {}),
         headers: incomingHeaders,
+        client: deps.refundClient,
         walletAdapter: deps.walletAdapter,
         storageAdapter: deps.storageAdapter,
         discoveryAdapter: deps.discoveryAdapter,
         modelManager: deps.modelManager,
         debugLevel: "DEBUG",
-        mode: deps.mode,
-        usageTrackingDriver: withSessionIdentity(deps.usageTrackingDriver, sessionId),
-        sdkStore: deps.store,
-        providerManager: deps.providerManager,
+        // Per-request identity travels on the call; the usage driver,
+        // provider manager and log sink are the client's (F2), so they are
+        // deliberately not repeated here.
+        sessionId,
         logger: reqLogger,
-        ...(deps.requestResponseLogSink
-          ? { requestResponseLogSink: deps.requestResponseLogSink }
-          : {}),
         ...(deps.routstrPubkey ? { routstrPubkey: deps.routstrPubkey } : {}),
         ...(deps.routstrModelsPubkey
           ? { routstrModelsPubkey: deps.routstrModelsPubkey }
@@ -2951,27 +3377,60 @@ export function createDaemonRequestHandler(deps: {
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
       // The message may be a node's own text: it must not end the log line.
       reqLogger.error(`Error: ${oneLine(message)}`);
-      if (!handedToSdk) await finishLocal(error instanceof InsufficientBalanceError ? 402 : 500, "Local inference preparation failed.");
+      const notEligible = isEnclavaNotEligibleError(error);
+      const appraisalFailed = isEnclavaPrewriteError(error);
+      const topUpUnresolved = isProviderTopUpUnresolvedError(error);
+      const insufficientBalance = isInsufficientBalanceError(error);
+      if (!handedToSdk) {
+        await finishLocal(notEligible || topUpUnresolved ? 409 : appraisalFailed ? 502 : insufficientBalance ? 402 : 500,
+          "Local inference preparation failed.");
+      }
       if (res.headersSent || res.destroyed) { res.destroy(); return; }
 
-      if (error instanceof InsufficientBalanceError) {
-        const balanceError = error as {
-          required?: number;
-          available?: number;
-          maxMintBalance?: number;
-          maxMintUrl?: string;
-        };
-        res.writeHead(402, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
+      if (notEligible) {
+        // Handing a request to the SDK is not an attempt: provider selection
+        // and the per-attempt guard can reject it before opening a socket.
+        if (attemptStarted) {
+          sendJson(res, 500, {
+            error: "Provider selection disagreed with the Enclava routing policy.",
+            error_type: "internal_not_eligible",
+            request_id: lifecycle.requestId,
+          });
+        } else {
+          sendJson(res, 409, {
             error: message,
-            error_type: "insufficient_balance",
-            required: balanceError.required,
-            available: balanceError.available,
-            maxMintBalance: balanceError.maxMintBalance,
-            maxMintUrl: balanceError.maxMintUrl,
-          }),
-        );
+            error_type: "tee_not_eligible",
+            mode: error.mode,
+            reason: error.reason,
+            baseUrl: error.baseUrl,
+          });
+        }
+        return;
+      }
+
+      if (appraisalFailed) {
+        sendJson(res, 502, {
+          error: "TEE appraisal failed; this request sent nothing on the failed provider operation.",
+          error_type: "tee_appraisal_failed",
+          code: error.code,
+        });
+        return;
+      }
+
+      if (topUpUnresolved) {
+        sendJson(res, 409, { error: message, error_type: "provider_topup_unresolved" });
+        return;
+      }
+
+      if (insufficientBalance) {
+        sendJson(res, 402, {
+          error: message,
+          error_type: "insufficient_balance",
+          required: error.required,
+          available: error.available,
+          maxMintBalance: error.maxMintBalance,
+          maxMintUrl: error.maxMintUrl,
+        });
         return;
       }
 

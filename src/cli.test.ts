@@ -992,3 +992,51 @@ describe("npubs register bootstrap token", () => {
     expect(result.exitCode).toBe(0);
   });
 });
+
+describe("providers TEE commands", () => {
+  const pinned = "https://pinned.example";
+  const unpinned = "https://plain.example";
+  const tee = { mode: "required", pinned: [pinned], eligible: [pinned] };
+
+  test("tee shows the mode, approved origin, local check and eligible count", async () => {
+    const result = await runAgainstProxy(["providers", "tee"], () => Response.json({ output: {
+      ...tee, identities: [{ ok: false, origin: pinned, code: "ENCLAVA_IDENTITY_MISMATCH", reason: "release changed" }],
+    } }));
+    expect(result.exitCode).toBe(0);
+    expect(result.requests.map(({ method, path }) => [method, path])).toEqual([["GET", "/providers/tee"]]);
+    expect(result.stdout).toContain("TEE: required (1 pinned)");
+    expect(result.stdout).toContain("TEE-eligible origins: 1");
+    expect(result.stdout).toContain(`${pinned}: ENCLAVA_IDENTITY_MISMATCH — release changed`);
+  });
+
+  test("tee-only aliases required and forwards force; no-trust auto/exclude print warnings", async () => {
+    for (const [arg, mode, warning] of [
+      ["tee-only", "required", undefined],
+      ["auto", "auto", "no pins configured; attestation is inactive"],
+      ["exclude", "exclude", "no pins configured; nothing to exclude"],
+    ] as const) {
+      const force = mode === "required";
+      const result = await runAgainstProxy(["providers", "tee", arg, ...(force ? ["--force"] : [])], () =>
+        Response.json({ output: { mode, warning } }));
+      expect(result.exitCode).toBe(0);
+      expect(result.requests).toHaveLength(1);
+      expect(result.requests[0]).toMatchObject({ method: "POST", path: "/providers/tee", body: { mode, force } });
+      expect(result.stdout).toContain("future requests; in-flight work keeps its starting policy");
+      if (warning) expect(result.stdout).toContain(warning);
+    }
+  });
+
+  test("providers list labels pinned and TEE-ineligible rows", async () => {
+    const result = await runAgainstProxy(["providers", "list"], () => Response.json({ output: {
+      tee, disabledCount: 0, totalCount: 2,
+      providers: [
+        { index: 1, baseUrl: pinned, disabled: false, tee: true, teeEligible: true },
+        { index: 2, baseUrl: unpinned, disabled: false, tee: false, teeEligible: false },
+      ],
+    } }));
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("TEE: required (1 pinned)");
+    expect(result.stdout).toContain(`${pinned} [TEE pin]`);
+    expect(result.stdout).toContain(`${unpinned} [TEE-ineligible]`);
+  });
+});

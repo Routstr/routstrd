@@ -4,9 +4,10 @@ import { createMemoryUsageTrackingDriver } from "@routstr/sdk/storage";
 import { createDaemonRequestHandler } from "./index";
 import { __resetUsageSummaryCacheForTest } from "./usage-summary";
 
-async function callSummary(query: string, endpoint = "/usage/summary") {
+async function callSummary(query: string, endpoint = "/usage/summary", walletClient = {}) {
   __resetUsageSummaryCacheForTest();
   const handler = createDaemonRequestHandler({
+    walletClient,
     store: { getState: () => ({ clientIds: [] }) },
     usageTrackingDriver: createMemoryUsageTrackingDriver([{
       id: "entry", timestamp: Date.now(), baseUrl: "https://provider.example/",
@@ -62,5 +63,25 @@ describe("unknown owner usage filters", () => {
     const res = await callSummary("npub=unknown", "/usage");
     expect(res.status).toBe(200);
     expect(res.json.output).toEqual([]);
+  });
+});
+
+
+describe("GET /wallet/payment-stats", () => {
+  it("requests wallet aggregates for the selected window", async () => {
+    const res = await callSummary("window=30d&timezone=UTC", "/wallet/payment-stats", {
+      async getCashuPaymentStats(start: number, end: number) {
+        expect(start).toBe(Date.parse(new Date(end).toISOString().slice(0, 10)) - 29 * 86_400_000);
+        return { sends: 4, receives: 2, swappedSends: 1, sendSwapFees: 1, receiveSwapFees: 2, firstRecordedAt: start };
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.output).toMatchObject({ window: "30d", sends: 4, receiveSwapFees: 2 });
+    expect(res.json.output.firstRecordedAt).toBe(res.json.output.start);
+  });
+
+  it("rejects invalid timezones and reports unsupported wallets", async () => {
+    expect((await callSummary("timezone=Invalid/Zone", "/wallet/payment-stats")).status).toBe(400);
+    expect((await callSummary("window=7d", "/wallet/payment-stats")).status).toBe(501);
   });
 });

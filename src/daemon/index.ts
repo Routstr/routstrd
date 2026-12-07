@@ -9,20 +9,32 @@ import {
   MintDiscovery,
   createStorageAdapterFromStore,
   createSdkStore,
-} from "@routstr/sdk";
-// ModelManager must come from the bun entrypoint so persistent Nostr event
-// storage (eventStoreDbPath) gets its SQLite-backed factory. The default
-// "@routstr/sdk" export is browser-safe and throws without that factory
-// (SDK 0.3.7+ browser-safe entrypoint split).
-import { ModelManager, closeConfidentialConnections, createBunSqliteRequestLifecycleDriver } from "@routstr/sdk/bun";
+} from "@routstr/sdk/bun";
+// Every SDK value the daemon constructs or matches comes from the bun
+// entrypoint. The SDK is built with tsup `splitting: false`, so each
+// entrypoint carries its own copy of every class; importing RoutstrClient from
+// the root while taking ModelManager or the Enclava transport from /bun would
+// put two copies of each class in one process, and the client would be checked
+// against a different copy than the transport it is handed. ModelManager
+// here is BunModelManager, which gives persistent Nostr event storage
+// (eventStoreDbPath) its SQLite-backed factory.
+import {
+  ModelManager,
+  closeConfidentialConnections,
+  createBunSqliteRequestLifecycleDriver,
+  createEnclavaTransport,
+  loadEnclavaTrust,
+} from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
-import type { SdkLogger } from "@routstr/sdk";
+import { primeEnclavaOrLog as runPrimingOrLog, primeEnclavaProviders as reportPriming } from "./enclava";
+import type { SdkLogger } from "@routstr/sdk/bun";
 import {
   CONFIG_DIR,
   DB_PATH,
   SOCKET_PATH,
   PID_FILE,
   REQUEST_RESPONSE_LOGS_DIR,
+  type RoutstrdConfig,
 } from "../utils/config";
 import { logger } from "../utils/logger";
 import { createUpdateCheckJob } from "./update-check-job";
@@ -49,7 +61,7 @@ function startupProgress(message: string): void {
 }
 
 import { parseArgs } from "./args";
-import { ensureDirs, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "./config-store";
+import { ConfigUnreadableError, ensureDirs, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "./config-store";
 import {
   createBunSqliteDriver,
   createBunSqliteUsageTrackingDriver,
@@ -59,10 +71,11 @@ import { createWalletAdapter } from "./wallet";
 import type { AutoRefillConfig } from "./wallet/auto-refill";
 import { recoverParkedTokens } from "./wallet/parked-tokens";
 import { createModelService } from "./models";
+import { resolveDaemonIdentity } from "./identity";
 import { createDaemonRequestHandler } from "./http";
 import { FileRequestResponseLogSink } from "./request-response-log-sink";
 import { formatModelRefreshSummary, refreshModelsAndIntegrations } from "../integrations";
-import { RoutstrClient } from "@routstr/sdk";
+import { RoutstrClient } from "@routstr/sdk/bun";
 import { mkdirSync } from "fs";
 import { dirname } from "path";
 import {
@@ -115,6 +128,22 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       })
     : undefined;
 
+  // Load host trust before anything is written: a bad verifier override must
+  // fail startup with config.json exactly as the operator left it, the same
+  // guarantee the loader gives for an unparseable file. Pins carry identity
+  // only; loading them is not a check of the signed events or a live appraisal.
+  // This needs only the already-validated section, no adapters, and runs under
+  // `off` too so a later `providers tee required` needs no restart.
+  const enclavaTrust = config.enclava?.pins?.length
+    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
+    : undefined;
+  startupProgress(
+    enclavaTrust
+      ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
+        "signed listing and live appraisal are checked per request."
+      : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
+  );
+
   await ensureDirs();
 
   const updatedConfig = { ...config, port, host, provider };
@@ -134,12 +163,18 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const discoveryAdapter = await createShardedDiscoveryAdapter({ driver: sqliteDriver });
   const storageAdapter = createStorageAdapterFromStore(store);
   startupProgress("Routstr databases ready.");
+  // The node's own identity, when it has one. Discovery policy authored by it
+  // outranks the advertiser's (SDK identity precedence), which is what makes a
+  // local model-path whitelist possible without a second config mechanism.
+  const identity = resolveDaemonIdentity(config);
   const modelManager = new ModelManager(discoveryAdapter, {
     logger: daemonSdkLogger,
     eventStoreDbPath: `${CONFIG_DIR}/events.db`,
     routstrPubkey: config.routstrPubkey,
     routstrModelsPubkey: config.routstrModelsPubkey,
     nostrRelays: config.relays,
+    identityPubkey: identity?.pubkey,
+    identitySigner: identity?.sign,
   });
   // Create shared ProviderManager for consistent failure tracking across all requests
   const providerManager = new ProviderManager(discoveryAdapter, store, daemonSdkLogger);
@@ -148,12 +183,37 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const mintDiscovery = new MintDiscovery(discoveryAdapter, {
     logger: daemonSdkLogger,
   });
+  const enclavaTransport = enclavaTrust
+    ? createEnclavaTransport({ pins: enclavaTrust, modelManager, discoveryAdapter })
+    : undefined;
+  // Priming appraises nothing over a socket: it loads the signed identity
+  // each pinned origin must present at request time, without which `required`
+  // would refuse every request to a pinned origin. Only meaningful with pins.
+  // The client is constructed after the wallet, which is after this point in
+  // startup; every caller runs after startup, so an unassigned client here
+  // would be a wiring bug, not a normal state, and is reported rather than
+  // hidden behind a silent return.
+  let refundClient: RoutstrClient | undefined;
+  const primeEnclavaProviders = enclavaTransport
+    ? (force = false) => {
+        // The client is constructed after the wallet, later in startup; every
+        // caller runs after startup, so an unassigned client here would be a
+        // wiring bug, not a normal state, and is reported rather than hidden.
+        if (!refundClient) throw new Error("Enclava priming requested before the client exists");
+        return reportPriming(() => refundClient!.primeEnclavaProviders(force), daemonSdkLogger);
+      }
+    : undefined;
+  const primeEnclavaOrLog = (phase: string) =>
+    runPrimingOrLog(primeEnclavaProviders, logger, phase);
+
   const {
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
     getModelProviders,
     getModelPaths,
+    getModelPathPolicySource,
+    setLocalModelPaths,
     refreshProvidersAndModels,
   } = createModelService(modelManager, providerManager, store, mintDiscovery);
 
@@ -190,8 +250,28 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // Uses a getter that reads config from disk each cycle, so
   // CLI changes take effect immediately without a daemon restart.
 
+  // Background jobs read config on every tick. A file the operator broke at
+  // runtime must not kill the daemon: log it once and skip the tick, until a
+  // successful read or save clears the cached failure.
+  let loggedConfigError: ConfigUnreadableError | undefined;
+  const readConfigForBackgroundJob = (job: string): RoutstrdConfig | undefined => {
+    try {
+      return loadDaemonConfigSync();
+    } catch (error) {
+      if (!(error instanceof ConfigUnreadableError)) throw error;
+      if (loggedConfigError !== error) {
+        loggedConfigError = error;
+        logger.error(`Skipping ${job}: ${error.message}`);
+      }
+      return undefined;
+    }
+  };
+
   const getAutoRefillConfig = (): AutoRefillConfig | undefined => {
-    const cfg = loadDaemonConfigSync();
+    const cfg = readConfigForBackgroundJob("auto-refill");
+    // Unreadable config: no auto-refill this cycle. Never spend against a
+    // config the daemon cannot parse.
+    if (cfg === undefined) return undefined;
     if (cfg.nwc?.autoRefill?.enabled && cfg.nwc?.connectionString) {
       return {
         threshold: cfg.nwc.autoRefill.threshold,
@@ -208,14 +288,26 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     nwcConnectionString: config.nwc?.connectionString,
   });
 
-  const refundClient = new RoutstrClient(
+  // One client for routing, wallet and refunds (F2). Everything the daemon
+  // owns is passed here, not on the routeRequests call: when a client is
+  // supplied the SDK ignores those per-call options, so a second copy of them
+  // would be a silent source of truth nobody reads.
+  refundClient = new RoutstrClient(
     walletAdapter,
     storageAdapter,
     discoveryAdapter,
     "min",
     "apikeys",
-    { logger: daemonSdkLogger },
+    {
+      logger: daemonSdkLogger,
+      usageTrackingDriver,
+      sdkStore: store,
+      providerManager,
+      ...(requestResponseLogSink ? { requestResponseLogSink } : {}),
+      enclava: { mode: config.enclava?.mode ?? "off", transport: enclavaTransport },
+    },
   );
+  if (!refundClient) throw new Error("unreachable: client just constructed");
 
   // Wallet startup has acquired the process PID lock. Only its owner may
   // interrupt the previous daemon instance's unfinished rows.
@@ -238,11 +330,14 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       getAvailableModels,
       getModelProviders,
       getModelPaths,
+      getModelPathPolicySource,
+      setLocalModelPaths,
       refreshProvidersAndModels,
       mode: config.mode || "apikeys",
       autoModelPath: config.autoModelPath === true,
       confidentialUpstream: config.confidentialUpstream,
       maxTokens: config.maxTokens ?? 64000,
+      maxRequestBytes: config.maxRequestBytes,
       routstrPubkey: config.routstrPubkey,
       routstrModelsPubkey: config.routstrModelsPubkey,
       usageTrackingDriver,
@@ -251,6 +346,20 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       providerManager,
       refundClient,
       requestResponseLogSink,
+      ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
+      ...(enclavaTrust
+        ? {
+            enclavaPins: enclavaTrust,
+            // What this process actually loaded. The mode switch compares it
+            // with config.json so `required` cannot be saved for a trust set
+            // the running transport never built.
+            enclavaTrustSpec: {
+              pins: config.enclava!.pins!,
+              ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
+            },
+            enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
+          }
+        : {}),
     }),
   );
 
@@ -277,7 +386,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     enabled: boolean;
     intervalMs: number;
   } => {
-    const autoRefresh = loadDaemonConfigSync().autoRefresh;
+    const autoRefresh = readConfigForBackgroundJob("provider refresh")?.autoRefresh;
     const intervalMs =
       typeof autoRefresh?.intervalMs === "number" && autoRefresh.intervalMs > 0
         ? autoRefresh.intervalMs
@@ -314,6 +423,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     } catch (error) {
       logger.error("Scheduled model refresh failed:", error);
     }
+    // Pinned identities are discovery state: reload them with the models so
+    // request-time checks never consult a stale listing.
+    await primeEnclavaOrLog("scheduled refresh");
   };
 
   /**
@@ -425,7 +537,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // Low-frequency background update check. It only caches the answer in
   // update-state.json for the CLI/TUI to read; it never installs anything.
   const updateCheckJob = createUpdateCheckJob({
-    enabled: () => loadDaemonConfigSync().updateCheck !== false,
+    enabled: () => readConfigForBackgroundJob("update check")?.updateCheck !== false,
   });
 
   let walletDisposePromise: Promise<void> | undefined;
@@ -508,7 +620,12 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
         startModelRefreshJob();
         startRefundJob();
         updateCheckJob.start();
-      });
+      })
+      // Priming needs only the completed bootstrap, not the refresh: run it
+      // on either outcome. A failed refresh is exactly when identity evidence
+      // is most likely stale, and `required` would otherwise refuse every
+      // request to a pinned origin until the next scheduled pass. Never throws.
+      .finally(() => primeEnclavaOrLog("startup"));
   });
 }
 

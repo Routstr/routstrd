@@ -299,6 +299,9 @@ for (const message of [
       getModelIdMappings: () => null,
       getDisabledProviders: () => [],
       getCachedMints: () => ({}),
+      // The SDK ranks with a provider manager of its own over this adapter
+      // (the daemon no longer passes one per request).
+      getCachedModels: () => ({ [NODE]: [model] }),
     },
     modelManager: {
       getBaseUrls: () => [NODE],

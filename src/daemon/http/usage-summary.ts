@@ -496,6 +496,19 @@ async function buildWeeklyTimeline(
 
 type UsageCalendar = ReturnType<typeof createUsageCalendar>;
 
+/** Inclusive UTC start shared by model usage and wallet payment stats. */
+export function getTimeWindowStart(
+  window: TimeWindow, now: number, tzOffsetMinutes: number, calendar?: UsageCalendar,
+): number | undefined {
+  // Align elapsed-hour windows using the actual current offset, not an
+  // ambiguous wall-hour conversion during the autumn repeat.
+  return calendar && window !== "all"
+    ? window === "today"
+      ? now - (calendar.wallTime(now) % HOUR_MS) - (now % 1000) - 23 * HOUR_MS
+      : calendar.toUtc(calendar.dayStart(now) - (window === "7d" ? 6 : 29) * DAY_MS)
+    : windowRangeStartUtc(window, now, tzOffsetMinutes);
+}
+
 function addStat(target: StatRow, row: UsageAggregateRow): void {
   target.requests += row.requests;
   target.cost += row.cost;
@@ -815,13 +828,7 @@ export async function getUsageSummary(
   const cacheKey = `${count}:${clientIdentity}:${tzOffsetMinutes}${filterKey}:${window}:${timeZone ?? "fixed"}`;
   const now = Date.now();
   const calendar = timeZone ? createUsageCalendar(timeZone) : undefined;
-  // Align elapsed-hour windows using the actual current offset, not an
-  // ambiguous wall-hour conversion during the autumn repeat.
-  const rangeStart = calendar && window !== "all"
-    ? window === "today"
-      ? now - (calendar.wallTime(now) % HOUR_MS) - (now % 1000) - 23 * HOUR_MS
-      : calendar.toUtc(calendar.dayStart(now) - (window === "7d" ? 6 : 29) * DAY_MS)
-    : windowRangeStartUtc(window, now, tzOffsetMinutes);
+  const rangeStart = getTimeWindowStart(window, now, tzOffsetMinutes, calendar);
 
   if (
     _cache !== null &&

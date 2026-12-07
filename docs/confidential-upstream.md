@@ -226,9 +226,10 @@ each (`retiring armed … unused …; its deposit of N msat is charged (M msat
 for unused spares so far)`). A failed arm, or an armed connection that died
 before it was used, pauses arming for that key (30 s, doubling up to 10 min);
 too little balance for the deposit retries after 30 s without escalating.
-Pre-warming is not used for one-off Cashu bearers (`xcashu` mode): they run
-on framing `"1.1"` (a connection per token), or `"2"` with a connection of
-their own.
+Pre-warming is not used for a Cashu bearer (a node's bootstrap credential,
+before the node returned an API key for it): it runs on framing `"1.1"` (a
+connection per token), or `"2"` with a connection of its own. Settlement is
+always against the node-side key's balance (the SDK has no xcashu mode).
 
 Measured on loopback against Venice (time to first token at the local API):
 a cold request 1.3–1.9 s, a request on an open framing-`"2"` connection

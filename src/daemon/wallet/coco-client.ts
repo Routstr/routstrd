@@ -1,3 +1,4 @@
+import { readCashuPaymentStats } from "./payment-stats";
 import { waitForReceive } from "./receive-wait";
 import { startOnlineProofBootstrap } from "./online-proof-bootstrap";
 import { sweepOfflineSends } from "./offline-sweep";
@@ -2758,6 +2759,10 @@ export async function createCocoClient(
         logger.warn("Wallet shutdown incomplete; database and ownership retained until recovery settles");
         throw error;
       });
+    },
+
+    async getCashuPaymentStats(start, end) {
+      return readCashuPaymentStats(database, start, end);
     },
 
     async getHistory(offset?: number, limit?: number): Promise<HistoryEntry[]> {

@@ -1,3 +1,4 @@
+import { imageCount } from "../../utils/usage-display.ts";
 import { CLIENT_COLORS, COLORS, MODEL_COLORS, WINDOW_LABELS, WINDOW_ORDER, tabShowsWindowBarInChrome } from "./constants.ts";
 import type { Tab } from "./types.ts";
 import {
@@ -200,20 +201,28 @@ export function renderOverview(
   const totals = stats.window.totals;
   const totalRequests = totals.requests;
   const totalVisibleCost = totals.satsCost;
-  const avgCost = totalRequests > 0 ? totalVisibleCost / totalRequests : 0;
-  const avgTokens = totalRequests > 0 ? totals.totalTokens / totalRequests : 0;
-
   const leftBox = [
-    `${COLORS.bold}Total Spent:${COLORS.reset} ${COLORS.green}${formatCost(totalVisibleCost)} sats${COLORS.reset}`,
+    `${COLORS.bold}Model Spend:${COLORS.reset} ${COLORS.green}${formatCost(totalVisibleCost)} sats${COLORS.reset}`,
     `${COLORS.bold}Total Requests:${COLORS.reset} ${formatReqs(totalRequests)}`,
-    `${COLORS.bold}Avg Cost/Req:${COLORS.reset} ${formatCost(avgCost)} sats`,
+    `${COLORS.bold}Total Tokens:${COLORS.reset} ${formatNumber(totals.totalTokens)}`,
   ];
 
-  const rightBox = [
-    `${COLORS.bold}Total Tokens:${COLORS.reset} ${formatNumber(totals.totalTokens)}`,
-    `${COLORS.bold}Avg Tokens/Req:${COLORS.reset} ${formatNumber(Math.round(avgTokens))}`,
-    `${COLORS.bold}Prompt/Comp:${COLORS.reset} ${(totals.promptTokens / Math.max(1, totals.completionTokens)).toFixed(2)}x`,
-  ];
+  // The app may still be showing cached usage while a new window loads. Never
+  // paint previous-window wallet totals under the newly selected label.
+  const payments = stats.payments?.window === activeWindow ? stats.payments : null;
+  const n = (value: number) => value.toLocaleString();
+  const rightBox = payments ? [
+    `Cashu swap fees · ${WINDOW_LABELS[activeWindow]}: ${n(payments.sendSwapFees + payments.receiveSwapFees)} sat (S: ${n(payments.sendSwapFees)} / R: ${n(payments.receiveSwapFees)})`,
+    `Cashu Transactions: ${n(payments.sends + payments.receives)} (S: ${n(payments.sends)} / R: ${n(payments.receives)})`,
+    `Sends Requiring Swap: ${n(payments.swappedSends)}/${n(payments.sends)}`,
+  ] : [`${COLORS.dim}Payment stats unavailable${COLORS.reset}`, "", ""];
+  const paymentTitle = "Payment Stats (Send/Receive)";
+  // Earliest operation is not a wallet creation timestamp; it indicates how
+  // far we can verify the local record, not whether earlier activity occurred.
+  if (payments?.start != null && payments.firstRecordedAt != null && payments.start < payments.firstRecordedAt) {
+    const since = new Date(payments.firstRecordedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+    rightBox[2] += `${COLORS.dim} · records since ${since}${COLORS.reset}`;
+  }
 
   const halfWidth1 = Math.floor(width / 2);
   const halfWidth2 = width - halfWidth1;
@@ -292,12 +301,18 @@ export function renderOverview(
   // tab chrome (which the Overview content scrolls away from).
   sections.push(renderBox([renderWindowSelector(activeWindow)], width, "Time Window"));
 
-  sections.push(combineSideBySide(
-    renderBox(leftBox, halfWidth1, "Stats of Sats"),
-    renderBox(rightBox, halfWidth2, "Token Stats"),
-    halfWidth1,
-    halfWidth2,
-  ));
+  const paymentWidth = Math.max(paymentTitle.length + 5, ...rightBox.map(line => stripAnsi(line).length + 4));
+  if (halfWidth2 >= paymentWidth) {
+    sections.push(combineSideBySide(
+      renderBox(leftBox, halfWidth1, "Usage Stats"),
+      renderBox(rightBox, halfWidth2, paymentTitle),
+      halfWidth1,
+      halfWidth2,
+    ));
+  } else {
+    sections.push(renderBox(leftBox, width, "Usage Stats"));
+    sections.push(renderBox(rightBox, width, paymentTitle));
+  }
 
   const modelStats = stats.window.models;
   if (modelStats.length > 0) {
@@ -796,17 +811,26 @@ export function tokenSegments(entry: {
 }
 
 /**
- * The OUT cell of a Recent row. Image endpoints bill per image and report no
- * tokens, so a row with images and no output tokens shows the image count
- * (`outputImages`, from the node's `X-Routstr-Image-Count`) instead of `0`.
+ * The OUT cell of a Recent row.
+ *
+ * Image endpoints report no tokens but do report an image count, so a row is
+ * drawn as `<tokens>`, `<n> img`, or `<tokens> + <n> img`. Images are a
+ * separate unit and never a substitute for completion tokens: a JSON image
+ * reply (OpenRouter dialect) reports both `completion_tokens` and an image
+ * count, and dropping either one misstates what the request produced.
+ *
+ * A row with no images, including one from an SDK that does not record them,
+ * renders exactly as before.
  */
 export function formatOutput(
   segments: Pick<TokenSegments, "output">,
   outputImages: number | undefined,
 ): string {
-  const images = outputImages ?? 0;
-  if (segments.output === 0 && images > 0) return `${formatNumber(images)} img`;
-  return formatNumber(segments.output);
+  const tokens = formatNumber(segments.output);
+  const images = imageCount(outputImages);
+  if (images === 0) return tokens;
+  const imageText = `${formatNumber(images)} img`;
+  return segments.output > 0 ? `${tokens} + ${imageText}` : imageText;
 }
 
 /** One coloured slice of a {@link renderStackedBar}. */
@@ -913,8 +937,8 @@ export function renderRequestTable(recentEntries: RequestTableEntry[], width: nu
   // column and OUT to the right, so both halves need the widest value on show.
   const tokenRows = recentEntries.map((entry) => tokenSegments({ ...entry, promptTokens: entry.promptTokens ?? undefined, completionTokens: entry.completionTokens ?? undefined }));
   const inputTexts = tokenRows.map((row, i) => recentEntries[i]!.promptTokens === null ? "—" : formatNumber(row.input));
-  // `outputImages` arrives with SDK versions that persist the node's
-  // X-Routstr-Image-Count; older entries simply lack it.
+  // `outputImages` only arrives from SDK versions that persist the node's
+  // X-Routstr-Image-Count; older entries simply lack it and render as tokens.
   const outputTexts = tokenRows.map((row, i) =>
     recentEntries[i]!.completionTokens === null
       ? "—"

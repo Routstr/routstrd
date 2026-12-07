@@ -37,6 +37,8 @@ function startLoop(options: {
   config?: AutoRefillConfig;
   nwcBalance?: number | (() => Promise<number | undefined>) | undefined;
   pay?: (invoice: string) => Promise<{ preimage?: string; fees_paid?: number }>;
+  /** Pass the config through verbatim, including undefined (unreadable config). */
+  rawConfig?: boolean;
 }): Harness {
   let receiveCalls = 0;
   let payCalls = 0;
@@ -68,7 +70,7 @@ function startLoop(options: {
   const stop = startAutoRefillLoop(
     client,
     () => connectedWallet,
-    () => options.config ?? { threshold: 40_000, amount: 50_000, cooldownMs: 60_000 },
+    () => (options.rawConfig ? options.config : (options.config ?? { threshold: 40_000, amount: 50_000, cooldownMs: 60_000 })),
     5,
     pay,
     getNwcBalance,
@@ -275,4 +277,18 @@ it("refills again once the timed-out invoice expired unpaid", async () => {
 
 it("still retries a payment that failed for another reason", async () => {
   expect(await invoicesCreated("relay closed")).toBeGreaterThan(1);
+});
+
+describe("auto-refill with an unreadable config", () => {
+  test("getConfig returning undefined (config-store read failed) spends nothing", async () => {
+    // readConfigForBackgroundJob returns undefined when config.json cannot be
+    // parsed, and createWalletAdapter has no autoRefill fallback, so undefined
+    // is the whole guard: no invoice, no payment, no spend against a config
+    // the daemon cannot read.
+    const h = startLoop({ balance: { [MINT]: 1_000 }, rawConfig: true });
+    await sleep(60);
+    h.stop();
+    expect(h.receiveCalls()).toBe(0);
+    expect(h.payCalls()).toBe(0);
+  });
 });

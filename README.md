@@ -29,7 +29,8 @@ npm or running from source requires the [Bun](https://bun.sh) runtime.
 **Standalone binary (recommended):**
 
 Installs the standalone executable for Linux or macOS (x64 or arm64) into
-`$HOME/.local/bin`. No Bun, Node.js, or npm required.
+`$HOME/.local/bin`. No Bun, Node.js, or npm required. Linux archives come in
+glibc and musl flavours, and the installer picks the one your system can run.
 
 ```sh
 curl -fsSL https://github.com/Routstr/routstrd/releases/latest/download/install.sh | sh
@@ -47,12 +48,26 @@ The installer downloads the release archive, verifies it against the release
 `SHA256SUMS`, and only replaces an existing `routstrd` once the checksum matches
 and the extracted binary reports the expected version.
 
+Standalone archives are native executables, not scripts: a glibc build cannot
+start on musl and vice versa, so Linux archives are published for both (the
+musl one is suffixed `-musl`) and the installer detects which to fetch. On
+Alpine, install the C++ runtime the musl build links against first:
+
+```sh
+apk add libstdc++
+```
+
+Neither flavour runs on Android/Termux, on a 32-bit userland behind a 64-bit
+kernel, or from a directory mounted `noexec`; use `bun install -g routstrd`
+there.
+
 <details>
 <summary>Manual install</summary>
 
-Download the archive for your operating system and architecture from the
-[latest GitHub Release](https://github.com/Routstr/routstrd/releases/latest).
-Release archives are available for Linux and macOS on x64 and arm64.
+Download the archive for your operating system, architecture, and C library from
+the [latest GitHub Release](https://github.com/Routstr/routstrd/releases/latest).
+Release archives are available for Linux (glibc and musl) and macOS, on x64 and
+arm64; musl archives are named `routstrd-v<version>-linux-<arch>-musl.tar.gz`.
 
 ```sh
 grep "routstrd-v0.4.9-linux-x64.tar.gz" SHA256SUMS | shasum -a 256 -c -
@@ -171,8 +186,8 @@ routstrd clients --disable-automatic-refresh
 routstrd clients --enable-automatic-refresh
 ```
 
-Show or toggle automatic model-path selection (applied to the running daemon
-immediately — no restart):
+Show or toggle automatic model-path selection (enabled by default; applied to
+the running daemon immediately — no restart):
 ```sh
 routstrd models auto-model-path          # show the current setting
 routstrd models auto-model-path on
@@ -195,6 +210,89 @@ Clear all active cooldowns and failure strikes so every provider is retried now:
 ```sh
 routstrd cooldowns --reset
 ```
+
+### Enclava TEE routing
+
+Use `routstrd providers tee` to see the running daemon’s mode, approved origins,
+local identity checks, and the number of origins allowed by that TEE policy.
+`routstrd providers list` marks pinned and TEE-ineligible rows separately from
+review and reachability status.
+
+| Mode | Routing policy |
+| --- | --- |
+| `off` (default) | No TEE restriction or appraisal, even for pinned origins. |
+| `auto` | No TEE restriction; appraise the connection when a pinned origin is selected. Without pins, attestation is inactive. |
+| `required` (`tee-only`) | Select only pinned origins and fail closed if attestation fails. Requires configured trust and at least one pin. |
+| `exclude` | Do not route to pinned origins. Without pins, there is nothing to exclude. |
+
+Set the mode with `routstrd providers tee <mode>`. The running daemon saves it
+for the next restart. The switch does no network work: it does not query Nostr
+relays, contact providers or mints, or perform an appraisal. For `required` it
+checks signed identity evidence already stored locally and leaves explicitly
+disabled providers disabled. If the evidence is missing or does not match,
+`--force` can save the policy anyway; it does not bypass request-time attestation.
+An appraisal applies only to the connection on which it was performed.
+
+The switch applies to future requests; in-flight requests keep the policy they
+started with. Mode governs routing, not payments or spending limits. For example,
+a refund of an existing balance at an unpinned provider can still go out over an
+unattested connection in `required` mode.
+
+Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
+approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
+`imageRepository`; no policy file, release id or verifier path is involved:
+
+```json
+"enclava": {
+  "mode": "off",
+  "pins": [{
+    "origin": "https://provider.example",
+    "coordinate": "38421:<hex node pubkey>:<d>",
+    "releasePubkey": "<hex release signer>",
+    "imageRepository": "ghcr.io/routstr/core"
+  }]
+}
+```
+
+The user does **not** create or download a local policy file. The daemon delegates attestation to the Routstr SDK:
+
+| Source | What it supplies |
+| --- | --- |
+| Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
+| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and carries the three-element `["attestation", "enclava-tee", origin]` tag; the release is resolved per request and is not pinned by event id. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
+| Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
+
+The SDK combines the signed inputs into `enclava-trust-policy-v1` for the
+bundled verifier. The node tag supplies its organization, application and
+org keyring checks. The SDK does not get these expected values from the live
+proof or pin an exact deployment ID. The node operator can redeploy the same
+app without asking the Routstr team to sign another release.
+
+**Rollout:** the image publisher must produce the v2 release with the signed
+platform and build facts. The node operator must publish the node tag for the
+same origin; the release is resolved from the signed listing per request. A legacy image-only release,
+missing node tag or expired release is not sufficient. Passing the local
+`providers tee` identity check is not a successful live appraisal. Packaging
+the daemon for release also requires updating the lockfile against the
+published SDK and verifying a clean frozen install.
+
+Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
+your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
+`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon loads the
+pins and checks any override files against their hashes before saving config.
+Restart after changing trust material; switching modes does not reload it. A
+switch to `required` refuses with `409` (`tee_requires_restart`) when
+`config.json` no longer matches the trust this process loaded, and when the
+file has no pins at all (`tee_requires_trust`).
+
+`policyPath` and `policySha256` are gone: a pin is an identity, not a policy
+copy. The daemon refuses a pin that still carries either field so the migration
+is explicit rather than a silent change of what "approved" means.
+
+The daemon's npm package and its standalone release archives embed the SDK's
+Enclava verifier, so they ship its MIT license and third-party notices as
+`ENCLAVA-VERIFIER-LICENSE` and `ENCLAVA-VERIFIER-THIRD-PARTY-NOTICES.txt`, both
+copied from the installed `@routstr/sdk` by `scripts/copy-enclava-notices.ts`.
 
 ### Offline Cashu sends
 
@@ -417,12 +515,12 @@ Request body for `POST`:
 { "enabled": true }
 ```
 
-Reads or writes `autoModelPath` in the daemon's `config.json`, and applies it to
-routing immediately. `enabled` must be a boolean; anything else is a `400`
-rather than a silent disable. Both verbs return the live value (`autoModelPath`)
-and the value on disk (`configured`): they differ only when `config.json` was
-edited by hand, which still needs a restart to take effect. Manage it with
-`routstrd models auto-model-path`.
+Reads or writes `autoModelPath` in the daemon's `config.json` (enabled by
+default), and applies it to routing immediately. `enabled` must be a boolean;
+anything else is a `400` rather than a silent disable. Both verbs return the
+live value (`autoModelPath`) and the value on disk (`configured`): they differ
+only when `config.json` was edited by hand, which still needs a restart to take
+effect. Manage it with `routstrd models auto-model-path`.
 
 #### Route Request
 ```
@@ -467,6 +565,19 @@ Response:
 }
 ```
 
+## Usage monitor
+
+Run `rout monitor` to see model spend, requests, and tokens in **Usage
+Stats**. The **Payment Stats (Send/Receive)** box shows Cashu swap fees,
+transaction counts, and how many sends needed a swap. Both boxes follow the
+selected time window.
+
+A send counts when the wallet issues the token, even if it hasn't been
+redeemed. A receive counts when it is credited. Fees are based on confirmed
+send and receive swaps in the active wallet database, not failed attempts or
+quoted fees. Lightning fees and pre-melt swaps are excluded. Wallet backups
+aren't included, so older windows may show only partial records.
+
 ## Wallet storage
 
 The in-process Cashu wallet stores its mnemonic and proof database in
@@ -492,7 +603,7 @@ Configuration is stored in `~/.routstrd/config.json`:
   "port": 8008,
   "host": "127.0.0.1",
   "provider": null,
-  "autoModelPath": false,
+  "autoModelPath": true,
   "autoRefresh": { "enabled": true }
 }
 ```
@@ -504,13 +615,18 @@ every 21 minutes. Set it to `false` (or run
 refresh manually with `routstrd clients --manual-refresh`. `autoRefresh.intervalMs`
 overrides the 21-minute interval.
 
-`autoModelPath` defaults to `false`. Set it to `true` to let the SDK automatically
-choose and pin an advertised model path for `deepseek-v4.1-flash` requests.
-Explicit `x-routstr-model-path` request headers work independently of this
-setting and take precedence. Change it with
+`autoModelPath` (default `true`) lets the SDK automatically choose and pin an
+advertised model path for `deepseek-v4.1-flash` requests. Set it to `false` to
+route without model-path pinning. Explicit `x-routstr-model-path` request
+headers work independently of this setting and take precedence. Change it with
 `routstrd models auto-model-path on|off|toggle`: the daemon applies the new value
 to the next routed request, so editing the file by hand is only useful together
 with a restart.
+
+No action is needed on upgrade: files written before `autoModelPath` defaulted
+to `true` are migrated once (see `configVersion`), so the new default applies to
+existing installs too. Run `routstrd models auto-model-path off` to opt out; that
+choice is versioned and survives restarts and upgrades.
 
 `confidentialUpstream` (off by default) lets requests sent with the
 `x-routstr-verify: confidential` header run so the node never sees the prompt
@@ -552,6 +668,7 @@ replaces them wholesale.
 - `ROUTSTRD_WALLET_DIR` - Wallet data directory (default: `~/.routstrd/wallet`)
 - `ROUTSTRD_LOG_LEVEL` - Minimum level written to the daily log: `debug`, `info` (default), `warn` or `error`. See [docs/logging.md](docs/logging.md)
 - `ROUTSTRD_COCO_LOG_LEVEL` - Same, for the Cashu wallet-engine log (default: `debug`)
+- `ROUTSTRD_MAX_REQUEST_BYTES` - Largest request body the ingress buffers, in bytes (default: `20971520`, i.e. 20 MiB). Matches routstr-core's `max_request_body_bytes`: a larger body is refused locally with `413` instead of being forwarded to a node that would reject it. A plain decimal byte count is required - `20MB` or `1e6` is ignored with a warning rather than truncated into a tiny cap, leaving any `maxRequestBytes` in `config.json` in effect
 - `COCOD_DIR` - Legacy external cocod directory, used only for migration and exclusion (default: `~/.cocod`)
 
 ## Development
@@ -643,12 +760,13 @@ not part of `bun test`.
 
 1. Set a new `package.json` version and commit it. The release tag must be the
    same version prefixed with `v`, and the tag must not already exist.
-2. Push the tag. The release workflow runs lint and tests, builds Linux and
-   macOS executables for x64 and arm64, smoke-tests them, verifies the archives
-   through `install.sh` itself, and publishes the archives with `SHA256SUMS` and
-   `install.sh`. It also publishes `routstrd` to npm via trusted publishing
-   (OIDC, no token), skipping gracefully if that version already exists.
-3. Verify all four archives and `install.sh` appear in the GitHub Release and
+2. Push the tag. The release workflow runs lint and tests, builds Linux (glibc
+   and musl) and macOS executables for x64 and arm64, smoke-tests them, verifies
+   the archives through `install.sh` itself, and publishes the archives with
+   `SHA256SUMS` and `install.sh`. It also publishes `routstrd` to npm via trusted
+   publishing (OIDC, no token), skipping gracefully if that version already
+   exists.
+3. Verify all six archives and `install.sh` appear in the GitHub Release and
    validate each checksum before announcing it.
 4. In disposable environments for each platform, test `--version`, `--help`,
    foreground startup failure, and background `start`, `status`, and `stop`

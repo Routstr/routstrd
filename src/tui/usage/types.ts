@@ -1,3 +1,4 @@
+import type { CashuPaymentStats } from "../../daemon/wallet/payment-stats.ts";
 import type { UsageTrackingEntry } from "../../daemon/types.ts";
 import type {
   TimeWindow,
@@ -15,7 +16,13 @@ export interface UpdateInfo {
   text: string;
 }
 
+export interface WindowedPaymentStats extends CashuPaymentStats {
+  window: TimeWindow;
+  start: number | null;
+}
+
 export interface UsageStats {
+  payments?: WindowedPaymentStats | null;
   entries: UsageTrackingEntry[];
   totalEntries: number;
   totalSatsCost: number;

@@ -50,7 +50,7 @@ describe("cors allowlist", () => {
   });
 
   it("never exposes CLI and wallet surfaces", () => {
-    for (const path of ["/wallet/balance", "/wallet/send", "/settings/auto-refresh", "/tokens", "/clients", "/keys/api", "/stop", "/requests/abc", "/v1/chat/completions"]) {
+    for (const path of ["/wallet/balance", "/wallet/payment-stats", "/wallet/send", "/settings/auto-refresh", "/tokens", "/clients", "/keys/api", "/stop", "/requests/abc", "/v1/chat/completions"]) {
       expect(corsHeadersFor("GET", path, PAJA)).toBeNull();
       expect(corsHeadersFor("POST", path, PAJA)).toBeNull();
       expect(corsHeadersFor("OPTIONS", path, PAJA)).toBeNull();

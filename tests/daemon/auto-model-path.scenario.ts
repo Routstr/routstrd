@@ -136,12 +136,16 @@ switch (scenario) {
   // must be persisted, reported as the live value, and used by the very next
   // routed request — without a restart.
   case "enable-applies-live": {
+    // The setting defaults to on, so pin the "daemon booted with it off" state
+    // explicitly instead of relying on a default that no longer exists.
+    saveDaemonConfig({ ...loadDaemonConfigSync(), autoModelPath: false });
+
     await withServer(false, async (port) => {
       const api = client(port);
 
       assert(
         loadDaemonConfigSync().autoModelPath === false,
-        "autoModelPath must default to false",
+        "the seeded opt-out must survive a load",
       );
 
       const initial = await api.get();

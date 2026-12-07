@@ -1,7 +1,7 @@
 import { chmodSync, createWriteStream, mkdirSync, type WriteStream } from "fs";
 import { writeFile } from "fs/promises";
 import { join } from "path";
-import type { SdkLogger } from "@routstr/sdk";
+import type { SdkLogger } from "@routstr/sdk/bun";
 
 export interface RequestResponseLogRequestInput {
   requestId?: string;
