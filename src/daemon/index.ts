@@ -60,6 +60,7 @@ import {
 import { createWalletAdapter } from "./wallet";
 import type { AutoRefillConfig } from "./wallet/auto-refill";
 import { recoverParkedTokens } from "./wallet/parked-tokens";
+import { createTopUpSweep } from "./wallet/topup-sweep";
 import { createModelService } from "./models";
 import { resolveDaemonIdentity } from "./identity";
 import { createDaemonRequestHandler } from "./http";
@@ -472,8 +473,11 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // measures the next delay from when the pass settled.
   const REFUND_INTERVAL_MS = 42 * 60 * 1000; // 42 minutes
 
+  const sweepTopUps = createTopUpSweep(storageAdapter, refundClient.getBalanceManager());
+
   const runScheduledRefund = async (): Promise<void> => {
     logger.log("Running scheduled refund...");
+    await sweepTopUps();
     // Runs before the "nothing to refund" early return: a parked token can
     // exist with no API key left to refund.
     await recoverParkedTokens(refundClient, storageAdapter, {
@@ -563,6 +567,8 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
 
   startupProgress("Starting HTTP server...");
   server.listen(port, host, async () => {
+    // Recover durable top-ups without waiting for discovery or delaying HTTP startup.
+    void sweepTopUps();
     logger.log(`Routstr daemon listening on http://${host}:${port}/v1`);
     if (requestResponseLogDir) {
       logger.log(`Raw request/response logs: ${requestResponseLogDir}`);
