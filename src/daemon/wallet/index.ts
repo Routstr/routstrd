@@ -34,13 +34,20 @@ export function decodeCashuTokenAmount(token: string): {
 }
 
 export async function receiveCashuToken(
-  client: Pick<WalletClient, "receiveCashu">,
+  client: Pick<WalletClient, "receiveCashu" | "whenRecoverySettled">,
   token: string,
 ): Promise<{ message: string; amount: number; unit: "sat" | "msat" }> {
   // Validate the token before handing it to a state-changing wallet call. This
   // prevents a successful receive from being reported as a failure if local
   // metadata parsing ever rejects a future token format.
   const { amount, unit } = decodeCashuTokenAmount(token);
+  // A receive must not race background startup recovery. Both drive a coco
+  // receive operation, but the foreground path de-duplicates under a token hash
+  // while recovery work is keyed by operation id (receive-wait.ts), so the two
+  // attempts would consume the same proofs and one would come back spent. The
+  // promise settles on either outcome: a failed recovery leaves the receive to
+  // report the failure itself rather than refusing here.
+  await client.whenRecoverySettled?.();
   const message = await client.receiveCashu(token);
   return { message, amount, unit };
 }

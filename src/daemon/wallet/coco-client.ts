@@ -2366,6 +2366,11 @@ export async function createCocoClient(
       };
     },
 
+    /** `recoveryPromise` resolves on either outcome; disposal already awaits it. */
+    whenRecoverySettled(): Promise<void> {
+      return recoveryPromise;
+    },
+
     async unlock(_passphrase: string): Promise<string> {
       // coco-core does not support passphrase locking.
       // Wallet access is controlled by ~/.routstrd/wallet/config.json.
