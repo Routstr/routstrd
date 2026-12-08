@@ -371,14 +371,4 @@ export interface WalletClient {
   ): Promise<WalletProofCheckResult>;
   /** Report background wallet recovery progress, when the wallet supports it. */
   getRecoveryProgress?(): Promise<WalletRecoveryProgress>;
-  /**
-   * Settle once background startup recovery is over, whether it succeeded or
-   * failed. Never rejects, and never waits on a later pass: the caller decides
-   * what a failed recovery means for its own operation.
-   *
-   * Receives wait on it because startup receive recovery re-drives `coco`
-   * receive operations under a key the foreground receive path cannot see
-   * (see receive-wait.ts), so nothing else de-duplicates the two.
-   */
-  whenRecoverySettled?(): Promise<void>;
 }

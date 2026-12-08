@@ -1,5 +1,5 @@
 import { readCashuPaymentStats } from "./payment-stats";
-import { waitForReceive } from "./receive-wait";
+import { waitForReceiveAfterRecovery } from "./receive-wait";
 import { startOnlineProofBootstrap } from "./online-proof-bootstrap";
 import { sweepOfflineSends } from "./offline-sweep";
 import { withTimeout as withRequestTimeout } from "../../utils/with-timeout";
@@ -724,6 +724,8 @@ export async function reopenFailedMintOperation(
 }
 
 export interface CreateCocoClientOptions {
+  /** Per-operation startup receive observation budget; does not cancel the refresh. */
+  startupReceiveTimeoutMs?: number;
   /** Override the canonical wallet data directory. */
   walletDir?: string;
   /** Deprecated alias retained for existing callers during migration. */
@@ -1809,7 +1811,7 @@ export async function runWalletRecovery(
   onProgress: (progress: RecoveryPhaseProgress) => void,
   receiveOperationIds?: string[],
   onStuckMintsKnown?: (mints: Set<string>) => void,
-  options: { cleanupLocalState?: () => Promise<void>; fetchImpl?: typeof fetch; outstanding?: RecoveryWork; shouldStop?: () => boolean } = {},
+  options: { startupReceiveTimeoutMs?: number; cleanupLocalState?: () => Promise<void>; fetchImpl?: typeof fetch; outstanding?: RecoveryWork; shouldStop?: () => boolean } = {},
 ): Promise<void> {
   surfacingRecoveryProgress = true;
   let failedMintQuotes = 0;
@@ -1908,7 +1910,7 @@ export async function runWalletRecovery(
         try {
           const work = coco.ops.receive.refresh(operationId);
           if (options.outstanding) trackRecovery(options.outstanding, recoveryKey("receive", operationId), work);
-          await withTimeout(work, 15_000);
+          await withTimeout(work, options.startupReceiveTimeoutMs ?? 15_000);
         } catch (error) {
           logger.warn("Targeted receive recovery did not complete", {
             operationId,
@@ -2195,7 +2197,8 @@ export async function createCocoClient(
       },
       receiveRecoveryOperationIds,
       (mints) => recoveryGate.publishStuckMints(mints),
-      { cleanupLocalState: () => cleanupLocalRecoveryState(coco!, repo), outstanding: recoveryOutstanding, shouldStop: () => disposed },
+      { cleanupLocalState: () => cleanupLocalRecoveryState(coco!, repo), outstanding: recoveryOutstanding,
+        shouldStop: () => disposed, startupReceiveTimeoutMs: options.startupReceiveTimeoutMs },
     )
       .then(async () => {
         await syncReceiveReservations();
@@ -2366,11 +2369,6 @@ export async function createCocoClient(
       };
     },
 
-    /** `recoveryPromise` resolves on either outcome; disposal already awaits it. */
-    whenRecoverySettled(): Promise<void> {
-      return recoveryPromise;
-    },
-
     async unlock(_passphrase: string): Promise<string> {
       // coco-core does not support passphrase locking.
       // Wallet access is controlled by ~/.routstrd/wallet/config.json.
@@ -2390,7 +2388,8 @@ export async function createCocoClient(
     async receiveCashu(token: string): Promise<string> {
       // Bound the foreground wait, not the monetary operation. The inner work
       // must retain its reservation through prepare/execute and late settlement.
-      return waitForReceive(recoveryOutstanding, hashReceiveToken(token), async () => {
+      return waitForReceiveAfterRecovery(recoveryOutstanding, hashReceiveToken(token), recoveryPromise, async () => {
+      assertOpen();
       const reservation = reserveReceiveToken(database, token);
       if (!reservation.acquired) {
         // `existing` is always present when the reservation was not acquired.
@@ -2409,18 +2408,22 @@ export async function createCocoClient(
             // duplicate. Refresh is idempotent and uses its stored output data.
             const operationId = phase.operationId;
             try {
-              const operation = await withTimeout(
-                coco.ops.receive.refresh(operationId),
-                15_000,
-              );
-              if (operation.state === "finalized") {
+              const key = recoveryKey("receive", operationId);
+              const owner = recoveryOutstanding.get(key);
+              // Some recovery runners return void. Join their real work (not
+              // their timeout), then read its durable outcome instead of casting.
+              const work = owner
+                ? owner.then(() => coco.ops.receive.get(operationId))
+                : trackRecovery(recoveryOutstanding, key, coco.ops.receive.refresh(operationId));
+              const operation = await withTimeout(work, 15_000);
+              if (operation?.state === "finalized") {
                 updateReceiveToken(database, reservation.tokenHash, {
                   state: "succeeded",
                   operationId: operation.id,
                 });
                 return "Token received successfully";
               }
-              if (operation.state === "rolled_back") {
+              if (operation?.state === "rolled_back") {
                 const finalizedSibling = await findFinalizedReceiveSibling(operation);
                 if (finalizedSibling) {
                   updateReceiveToken(database, reservation.tokenHash, {
