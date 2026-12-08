@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { initReceiveDedupSchema, reserveReceiveToken, updateReceiveToken } from "./receive-dedup";
 import { describe, expect, it } from "bun:test";
-import { waitForReceive } from "./receive-wait";
+import { waitForReceive, waitForReceiveAfterRecovery } from "./receive-wait";
 import { drainRecoveryWork, type RecoveryWork } from "./recovery-work";
 
 function gate() {
@@ -61,5 +61,42 @@ describe("foreground receive deadline", () => {
     blocked.resolve();
     await drainRecoveryWork(outstanding);
     expect(await waitForReceive(outstanding, "token", async () => "retry")).toBe("retry");
+  });
+});
+
+describe("receive waiting for startup recovery", () => {
+  it("does not start the wallet receive until recovery settles", async () => {
+    const recovery = gate();
+    let started = false;
+    const result = waitForReceiveAfterRecovery(new Map(), "token", recovery.promise, async () => { started = true; });
+    await Promise.resolve();
+    expect(started).toBe(false);
+    recovery.resolve();
+    await result;
+    expect(started).toBe(true);
+  });
+
+  it("bounds the caller's wait and finishes the receive once after timeout", async () => {
+    const outstanding: RecoveryWork = new Map();
+    const recovery = gate();
+    let calls = 0;
+    await expect(waitForReceiveAfterRecovery(outstanding, "token", recovery.promise, async () => ++calls, 5))
+      .rejects.toThrow("Timed out");
+    expect(calls).toBe(0);
+    expect(outstanding.size).toBe(1);
+    recovery.resolve();
+    await drainRecoveryWork(outstanding);
+    expect(calls).toBe(1);
+  });
+
+  it("duplicate callers join the same receive while startup is pending", async () => {
+    const outstanding: RecoveryWork = new Map();
+    const recovery = gate();
+    let calls = 0;
+    const receive = () => waitForReceiveAfterRecovery(outstanding, "token", recovery.promise, async () => ++calls);
+    const both = Promise.all([receive(), receive()]);
+    recovery.resolve();
+    expect(await both).toEqual([1, 1]);
+    expect(calls).toBe(1);
   });
 });
