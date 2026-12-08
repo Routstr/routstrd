@@ -54,6 +54,22 @@ describe("ensureV1Prefix", () => {
     expect(ensureV1Prefix("/systemone")).toBe("/v1/systemone");
   });
 
+  it("versions the image endpoints too", () => {
+    // An image client may leave the prefix to its base URL, exactly like the
+    // OpenAI SDKs; the provider only serves the versioned route.
+    for (const endpoint of [
+      "images/generations",
+      "images/edits",
+      "images/variations",
+      "image/generate",
+      "image/edit",
+      "image/inpaint",
+      "image/upscale",
+    ]) {
+      expect(ensureV1Prefix(`/${endpoint}`)).toBe(`/v1/${endpoint}`);
+    }
+  });
+
   it("leaves an already-versioned path alone, so it is idempotent", () => {
     for (const path of [
       "/v1/chat/completions",
@@ -61,6 +77,8 @@ describe("ensureV1Prefix", () => {
       "/v1/responses",
       "/v1/systemone",
       "/v1/messages/count_tokens",
+      "/v1/images/generations",
+      "/v1/image/generate",
     ]) {
       expect(ensureV1Prefix(path)).toBe(path);
       expect(ensureV1Prefix(ensureV1Prefix(path))).toBe(path);

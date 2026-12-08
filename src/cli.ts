@@ -50,7 +50,7 @@ import {
 } from "./utils/clients";
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "fs";
 import { execSync } from "child_process";
-import { dirname, join } from "path";
+import { dirname, join, resolve } from "path";
 import {
   CONFIG_DIR,
   DB_PATH,
@@ -100,6 +100,29 @@ import {
 } from "./utils/update-checker.ts";
 import { isStandaloneExecutable, pm2DaemonArgs } from "./runtime";
 import { VERSION } from "./version";
+import {
+  buildImageRequest,
+  effectiveFormat,
+  findUsageRow,
+  formatBytes,
+  formatImageModelList,
+  formatFromExtension,
+  formatSats,
+  isStdoutOutput,
+  MAX_IMAGE_BYTES,
+  outputPaths,
+  parseImagesResponse,
+  readCappedBody,
+  satsPerImage,
+  selectDefaultImageModel,
+  sizeWarnings,
+  sniffImageFormat,
+  withFormatExtension,
+  strippableFields,
+  type ImageModel,
+  type OutputFormat,
+  type UsageRow,
+} from "./utils/image-cli";
 import {
   isUpdateStateApplicable,
   readUpdateState,
@@ -1707,6 +1730,517 @@ program
         `   tokens p/c/t: ${entry.promptTokens}/${entry.completionTokens}/${entry.totalTokens}${formatImageUsage(entry.outputImages)} | request: ${reqId}`,
       );
     });
+  });
+
+/**
+ * The models the enabled providers serve, with modality and pricing.
+ *
+ * `/models?all=true` is the only view that carries image models: the curated
+ * routstr21 list behind `/v1/models` does not include them (Kling, Seedream, …),
+ * even though they route. A failure is not fatal — `--model` still works — so
+ * the caller gets an empty catalogue plus the error to report.
+ */
+async function loadProviderCatalogue(): Promise<{
+  models: ImageModel[];
+  error?: string;
+}> {
+  try {
+    const result = await callDaemon("/models?all=true");
+    if (result.error) return { models: [], error: result.error };
+    const models = (result.output as { models?: ImageModel[] } | undefined)?.models;
+    return { models: Array.isArray(models) ? models : [] };
+  } catch (error) {
+    return {
+      models: [],
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/**
+ * The prompt for an image request.
+ *
+ * `-` reads stdin, so a long prompt can come from a file or a heredoc instead of
+ * surviving shell quoting. Everything else is the joined argument list, because
+ * commander hands a variadic argument to the action as an array.
+ */
+async function readImagePrompt(parts: string[] | undefined): Promise<string> {
+  const joined = (parts ?? []).join(" ").trim();
+  if (joined !== "-") return joined;
+  if (process.stdin.isTTY) {
+    console.error("Reading the prompt from stdin; end it with Ctrl+D.");
+  }
+  return (await Bun.stdin.text()).trim();
+}
+
+/**
+ * Headers that steer and attribute one image request.
+ *
+ * No API key is attached by default. The daemon pays the provider node from its
+ * own stored provider key, and a client key only moves the charge onto that
+ * client's balance — which is not what someone typing `routstrd image` on their
+ * own machine is asking for. `--client` opts in, by id, name, or full key.
+ *
+ * The key travels as `x-api-key`, never as `Authorization: Bearer`: against a
+ * remote daemon `callDaemonUrl` signs the request with NIP-98 and *sets* the
+ * Authorization header, so a Bearer token written here would be silently
+ * replaced — the request would still succeed, billed to the daemon wallet
+ * instead of the client the caller named. The ingress reads either form
+ * (`getClientIdFromRequest` prefers a Bearer token, then `x-api-key`), so the
+ * separate header coexists with the signature. The CLI cannot see that header
+ * swap: it happens below it.
+ */
+async function imageRequestHeaders(options: {
+  client?: string;
+  provider?: string;
+}): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+
+  if (options.provider) headers["x-routstr-provider"] = options.provider;
+  if (!options.client) return headers;
+
+  if (options.client.startsWith("sk-")) {
+    headers["x-api-key"] = options.client;
+    return headers;
+  }
+
+  const result = await callDaemon("/clients");
+  const clients =
+    (
+      result.output as
+        | { clients?: Array<{ id: string; name: string; apiKey: string }> }
+        | undefined
+    )?.clients ?? [];
+
+  const wanted = options.client.toLowerCase();
+  const match =
+    clients.find((client) => client.id.toLowerCase() === wanted) ??
+    clients.find((client) => client.name.toLowerCase() === wanted);
+
+  if (!match) {
+    console.error(`No client matches '${options.client}'.`);
+    console.error(
+      clients.length > 0
+        ? `Known clients: ${clients.map((client) => client.id).join(", ")}.`
+        : "This daemon has no clients; pass the API key itself instead.",
+    );
+    process.exit(1);
+  }
+
+  headers["x-api-key"] = match.apiKey;
+  return headers;
+}
+
+/**
+ * The usage row this request wrote, if the daemon has already settled it.
+ *
+ * The row lands after the response body is forwarded: the proxy hands the bytes
+ * over first and settles accounting in `finalize()` (including a provider balance
+ * read), so it trails the response by up to a second or two. The CLI cannot read
+ * the response's `x-routstr-sdk-request-id` through the JSON client, so the match
+ * is model plus start time; polling briefly is what turns "never found" into
+ * "found a moment later". A row that never arrives is not an error —
+ * `routstrd usage` still shows it — so the search gives up quietly.
+ */
+const USAGE_POLL_DELAYS_MS = [0, 250, 250, 500, 500, 500];
+
+async function lookupImageUsage(
+  modelId: string,
+  since: number,
+): Promise<UsageRow | undefined> {
+  for (const [attempt, delay] of USAGE_POLL_DELAYS_MS.entries()) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, delay));
+    try {
+      const result = await callAuth("/usage?limit=20");
+      const row = findUsageRow(result.output, modelId, since);
+      if (row) return row;
+      if (result.error) return undefined;
+    } catch {
+      // No usage route (or no auth to it): stop asking, the summary says so.
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Fetch an image the provider returned as a URL instead of inline base64.
+ *
+ * The URL comes from the provider node, not from this process, so it is bounded:
+ * http(s) only, and the body is read in chunks against `MAX_IMAGE_BYTES` rather
+ * than `arrayBuffer()`d on trust — a node (or whatever it redirects to) that
+ * streams until memory runs out would otherwise take the CLI with it. Loopback
+ * and private addresses are deliberately *not* refused: a user running their own
+ * provider node is exactly the case that hands back `http://127.0.0.1:...`.
+ */
+async function fetchImageBytes(url: string): Promise<Uint8Array> {
+  let parsed: URL;
+  try {
+    parsed = new URL(url);
+  } catch {
+    throw new Error(`The provider returned an image URL that is not a URL: ${url}`);
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(
+      `Refusing to fetch the image from ${parsed.protocol} URL: only http(s) is supported.`,
+    );
+  }
+
+  const response = await fetch(url, { signal: AbortSignal.timeout(120_000) });
+  if (!response.ok) {
+    throw new Error(`Fetching ${url} failed: HTTP ${response.status}`);
+  }
+
+  // A declared length over the cap is refused before reading a byte of body.
+  const declared = Number(response.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(
+      `The image at ${url} is ${formatBytes(declared)}, over the ${formatBytes(MAX_IMAGE_BYTES)} limit.`,
+    );
+  }
+
+  if (!response.body) return new Uint8Array();
+  return readCappedBody(response.body, MAX_IMAGE_BYTES);
+}
+
+program
+  .command("image [prompt...]")
+  .description(
+    "Generate an image with an image model (Kling, Seedream, …) through the daemon",
+  )
+  .option(
+    "-m, --model <id>",
+    "Image model to call (default: the cheapest text-to-image model the providers serve)",
+  )
+  .option("-n, --count <number>", "Number of images to generate (max 10)", "1")
+  .option(
+    "-s, --size <spec>",
+    "Output size: pixels (1024x1024) or a tier (1K, 2K, 4K); sent as 'size', which every images API accepts",
+  )
+  .option(
+    "-r, --ratio <ratio>",
+    "Aspect ratio sent as 'aspect_ratio', e.g. 16:9; only upstreams that accept it honour it",
+  )
+  .option(
+    "-o, --output <path>",
+    "File or directory to write; '-' writes the image bytes to stdout",
+  )
+  .option(
+    "--format <format>",
+    "Output format: png, jpeg, or webp (default: from --output, else png)",
+  )
+  .option(
+    "--client <name-or-key>",
+    "Attribute usage to a client (id, name, or sk- key); default: the daemon wallet",
+  )
+  .option("--provider <url>", "Pin one provider node for this request")
+  .option(
+    "--list",
+    "List the image models the providers serve, with sats per image",
+    false,
+  )
+  .option("--json", "Print a JSON summary instead of text", false)
+  .action(async (
+    promptParts: string[] | undefined,
+    options: {
+      model?: string;
+      count: string;
+      size?: string;
+      ratio?: string;
+      output?: string;
+      format?: string;
+      client?: string;
+      provider?: string;
+      list: boolean;
+      json: boolean;
+    },
+  ) => {
+    // Validate everything the caller controls before touching the daemon, so a
+    // typo costs nothing: `ensureDaemonRunning` can start one, and the catalogue
+    // read is a request. `--list` has no prompt.
+    const prompt = options.list ? "" : await readImagePrompt(promptParts);
+    if (!options.list && !prompt) {
+      console.error('A prompt is required: routstrd image "a red apple on a table"');
+      console.error("See the image models with: routstrd image --list");
+      process.exit(1);
+    }
+
+    const requestedCount = Number.parseInt(options.count, 10);
+    if (!Number.isFinite(requestedCount) || requestedCount < 1) {
+      console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
+      process.exit(1);
+    }
+    if (requestedCount > 10) {
+      console.error(`--count ${requestedCount} is too many for one request; the limit is 10.`);
+      process.exit(1);
+    }
+
+    let format: OutputFormat;
+    try {
+      format = effectiveFormat({
+        requested: options.format,
+        output: options.output,
+      });
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+
+    await ensureDaemonRunning();
+
+    const catalogue = await loadProviderCatalogue();
+
+    if (options.list) {
+      const lines = formatImageModelList(catalogue.models);
+      if (catalogue.error) {
+        console.error(`Could not read the provider catalogue: ${catalogue.error}`);
+        process.exit(1);
+      }
+      console.log("");
+      for (const line of lines) console.log(line);
+      console.log("");
+      console.log('Generate with: routstrd image "<prompt>" --model <id>');
+      return;
+    }
+
+    let body: Record<string, unknown>;
+
+    const selected = options.model
+      ? catalogue.models.find((model) => model.id === options.model)
+      : selectDefaultImageModel(catalogue.models);
+    const modelId = options.model ?? selected?.id;
+
+    if (!modelId) {
+      console.error(
+        catalogue.error
+          ? `Could not read the provider catalogue: ${catalogue.error}`
+          : "No image model in the provider catalogue.",
+      );
+      console.error("Pass --model <id> to name one explicitly (see routstrd image --list).");
+      process.exit(1);
+    }
+
+    if (options.model && !selected) {
+      console.error(
+        `Note: '${modelId}' is not in the provider catalogue; sending the request anyway.`,
+      );
+    }
+    for (const warning of sizeWarnings(selected, options.size)) {
+      console.error(`Warning: ${warning}`);
+    }
+
+    try {
+      body = buildImageRequest({
+        model: modelId,
+        prompt,
+        count: requestedCount,
+        size: options.size,
+        ratio: options.ratio,
+        // Only an explicit --format is forwarded: a model that does not accept
+        // `output_format` would otherwise reject every request.
+        format: options.format ? format : undefined,
+      });
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+
+    const headers = await imageRequestHeaders(options);
+    const startedAt = Date.now();
+
+    /**
+     * Send the images request, retrying once without the decorations a strict
+     * upstream may refuse (`aspect_ratio`, `output_format`, a resolution tier).
+     *
+     * Kling advertises 2K/4K and still answers `size: "2K"` with `Invalid enum
+     * value`, and no catalogue advertises `output_format` although Venice
+     * accepts it — what an upstream takes is not knowable locally. A 400/422 is
+     * unambiguous and unbilled, so one retry turns a provider-schema mismatch
+     * into an image instead of an error; `--json` reports what was sent.
+     *
+     * The payload is typed `unknown` on purpose: `callDaemon` answers with
+     * routstrd's management envelope `{output, error}`, but `/v1/...` is the
+     * inference proxy, which pipes the provider node's body through untouched.
+     * Reading it as `CommandResponse` would compile and be wrong, so the type
+     * stops here rather than pretending the two shapes are the same.
+     */
+    const send = async (
+      requestBody: Record<string, unknown>,
+    ): Promise<{ payload: unknown; sent: Record<string, unknown> }> => {
+      try {
+        const payload: unknown = await callDaemon("/v1/images/generations", {
+          method: "POST",
+          body: requestBody,
+          headers,
+        });
+        return { payload, sent: requestBody };
+      } catch (error) {
+        const strippable = strippableFields(requestBody);
+        const rejectable =
+          error instanceof DaemonHttpError &&
+          (error.status === 400 || error.status === 422) &&
+          strippable.length > 0;
+        if (!rejectable) throw error;
+
+        const reduced = { ...requestBody };
+        for (const field of strippable) delete reduced[field];
+        console.error(
+          `The provider rejected ${strippable.join(", ")} (${error.message}); retrying without ${strippable.length === 1 ? "it" : "them"}.`,
+        );
+        const payload: unknown = await callDaemon("/v1/images/generations", {
+          method: "POST",
+          body: reduced,
+          headers,
+        });
+        return { payload, sent: reduced };
+      }
+    };
+
+    let payload: unknown;
+    let sent: Record<string, unknown>;
+    try {
+      // The images API, not chat/completions: an image model rejects a chat
+      // request with "requires the images API".
+      ({ payload, sent } = await send(body));
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+
+    let decoded;
+    try {
+      decoded = parseImagesResponse(payload);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    }
+
+    const toStdout = isStdoutOutput(options.output);
+    if (toStdout && decoded.length > 1) {
+      console.error(
+        `The model returned ${decoded.length} images; --output - can only write one. Use --count 1 or --output <dir>.`,
+      );
+      process.exit(1);
+    }
+
+    const outputIsDirectory = options.output
+      ? existsSync(options.output) && statSync(options.output).isDirectory()
+      : false;
+    // One timestamp for the whole batch, so several images share a name stem.
+    const stampedAt = new Date();
+
+    const written: Array<{
+      path?: string;
+      bytes: number;
+      format: OutputFormat;
+      stdout?: boolean;
+    }> = [];
+    for (const image of decoded) {
+      let bytes: Uint8Array;
+      try {
+        bytes =
+          image.kind === "base64"
+            ? new Uint8Array(Buffer.from(image.data, "base64"))
+            : await fetchImageBytes(image.url);
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      }
+
+      // The provider decides what it sends; the name follows the bytes, so
+      // `-o apple.png` never ends up holding WebP.
+      const imageFormat = sniffImageFormat(bytes) ?? format;
+
+      if (toStdout) {
+        process.stdout.write(bytes);
+        written.push({ stdout: true, bytes: bytes.length, format: imageFormat });
+        continue;
+      }
+
+      // One path per decoded image; a provider that returns more than asked for
+      // still gets a distinct name, because `outputPaths` numbers by count.
+      const requested = outputPaths({
+        output: options.output,
+        count: decoded.length,
+        format: imageFormat,
+        now: stampedAt,
+        outputIsDirectory,
+      })[written.length];
+      if (!requested) {
+        console.error("Could not work out an output path for the image.");
+        process.exit(1);
+      }
+
+      // A name is a promise about content, and the provider decides the content.
+      // Recraft ignores `output_format` and returns WebP, so `-o apple.png` would
+      // otherwise leave a .png holding WebP; rename to match what arrived and say
+      // so, since the caller wrote the old name.
+      const declared = formatFromExtension(requested);
+      const target =
+        declared && declared !== imageFormat
+          ? withFormatExtension(requested, imageFormat)
+          : requested;
+      if (target !== requested) {
+        console.error(
+          `Note: wrote ${target} — the provider returned ${imageFormat.toUpperCase()}, not ${declared!.toUpperCase()}.`,
+        );
+      }
+
+      try {
+        mkdirSync(dirname(target), { recursive: true });
+        writeFileSync(target, bytes);
+      } catch (error) {
+        console.error(
+          `Could not write ${target}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        process.exit(1);
+      }
+      written.push({ path: resolve(target), bytes: bytes.length, format: imageFormat });
+    }
+
+    const usage = await lookupImageUsage(modelId, startedAt);
+    const cataloguePrice = satsPerImage(selected ?? { id: modelId });
+
+    // With `-o -` stdout carries image bytes, so everything else goes to stderr.
+    const emit = toStdout ? console.error : console.log;
+
+    if (options.json) {
+      const summary = {
+        model: modelId,
+        prompt,
+        format: written[0]?.format ?? format,
+        count: written.length,
+        images: written,
+        request: sent,
+        sats: usage?.satsCost,
+        satsEstimated: usage?.satsCost === undefined ? cataloguePrice : undefined,
+        provider: usage?.baseUrl,
+        requestId: usage?.requestId,
+      };
+      emit(JSON.stringify(summary, null, 2));
+      return;
+    }
+
+    emit(
+      `Generated ${written.length} image${written.length === 1 ? "" : "s"} with ${modelId}`,
+    );
+    for (const item of written) {
+      emit(
+        item.stdout
+          ? `  stdout  ${formatBytes(item.bytes)} (${item.format})`
+          : `  ${item.path}  ${formatBytes(item.bytes)} (${item.format})`,
+      );
+    }
+    if (usage?.satsCost !== undefined) {
+      emit(
+        `Cost: ${formatSats(usage.satsCost)}${usage.baseUrl ? ` via ${usage.baseUrl}` : ""}`,
+      );
+    } else if (cataloguePrice !== undefined) {
+      emit(
+        `Cost: not settled yet (catalogue price ${formatSats(cataloguePrice)}/image) — see routstrd usage`,
+      );
+    }
   });
 
 // Providers - list and manage providers

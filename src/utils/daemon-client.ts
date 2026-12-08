@@ -1,4 +1,5 @@
 import { existsSync } from "fs";
+import { daemonErrorMessage } from "./api-error";
 import { startDaemon } from "../start-daemon";
 import {
   CONFIG_FILE,
@@ -12,33 +13,14 @@ import {
   type HttpMethod,
 } from "./nip98";
 
+// The body parser moved to `api-error` (pure, no daemon imports) so the
+// images-API parser can share it; re-exported here so existing importers keep
+// their entry point.
+export { daemonErrorMessage };
+
 export interface CommandResponse {
   output?: unknown;
   error?: string;
-}
-
-/**
- * The human-readable message from a daemon error body.
- *
- * The daemon answers in two shapes and both must stay readable: most routes
- * send a flat `{ error: "..." }`, while the ingest-side refusals (413) copy
- * routstr-core's nested envelope `{ error: { message, type, code } }`. Reading
- * only the flat form would print `[object Object]` for the nested one.
- */
-export function daemonErrorMessage(
-  body: {
-    error?: string | { message?: string; type?: string; code?: string | number };
-    error_type?: string;
-    message?: string;
-  },
-  status: number,
-): string {
-  if (typeof body.error === "string" && body.error) return body.error;
-  if (body.error && typeof body.error === "object" && typeof body.error.message === "string") {
-    return body.error.message;
-  }
-  if (typeof body.message === "string" && body.message) return body.message;
-  return `HTTP ${status}`;
 }
 
 export async function loadConfig(): Promise<RoutstrdConfig> {
@@ -286,9 +268,19 @@ export const LOCAL_DAEMON_HEALTH_TIMEOUT_MS = 2_000;
 export const DAEMON_LONG_REQUEST_TIMEOUT_MS = 600_000;
 
 /** Routes that may legitimately outlive the default request timeout. */
-const LONG_RUNNING_ROUTES = ["/wallet/send/", "/wallet/receive/", "/wallet/sweep-offline", "/wallet/cleanup"];
+const LONG_RUNNING_ROUTES = [
+  "/wallet/send/",
+  "/wallet/receive/",
+  "/wallet/sweep-offline",
+  "/wallet/cleanup",
+  // Image generation is slow in a way chat completions are not: a single Kling
+  // 2K render measured ~50s, and its 4K tier is priced for the same call. At the
+  // default two-minute bound a slow render would report "outcome unknown" while
+  // the daemon kept running — and kept paying — above it.
+  "/v1/images/generations",
+];
 
-function requestTimeoutMs(path: string): number {
+export function requestTimeoutMs(path: string): number {
   const pathname = path.split("?")[0] ?? path;
   return LONG_RUNNING_ROUTES.some((route) => pathname.startsWith(route))
     ? DAEMON_LONG_REQUEST_TIMEOUT_MS

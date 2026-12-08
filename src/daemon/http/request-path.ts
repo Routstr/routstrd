@@ -57,6 +57,17 @@ const FORWARDED_ENDPOINTS = new Set([
   "messages/count_tokens",
   "embeddings",
   "systemone",
+  // Image generation. The node's allowlist carries the OpenAI images API and
+  // the provider-native routes beside it, and an image client is free to spell
+  // any of them without the version prefix; leaving them out here sent
+  // `/images/generations` upstream unversioned, which is a 404 at the provider.
+  "images/generations",
+  "images/edits",
+  "images/variations",
+  "image/generate",
+  "image/edit",
+  "image/inpaint",
+  "image/upscale",
 ]);
 
 /**

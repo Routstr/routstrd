@@ -1,6 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
+  DAEMON_LONG_REQUEST_TIMEOUT_MS,
+  DAEMON_REQUEST_TIMEOUT_MS,
   getDaemonBaseUrl,
+  requestTimeoutMs,
   urlHost,
   urlHosts,
 } from "../../src/utils/daemon-client";
@@ -56,5 +59,25 @@ describe("daemon URL host formatting", () => {
         daemonUrl: "https://daemon.example/",
       }),
     ).toBe("https://daemon.example");
+  });
+});
+
+describe("request timeouts", () => {
+  test("gives image generation the long bound", () => {
+    // A 2K Kling render measured ~50s; the two-minute default would abort a 4K
+    // one while the daemon kept paying for it.
+    expect(requestTimeoutMs("/v1/images/generations")).toBe(
+      DAEMON_LONG_REQUEST_TIMEOUT_MS,
+    );
+    expect(requestTimeoutMs("/v1/images/generations?provider=x")).toBe(
+      DAEMON_LONG_REQUEST_TIMEOUT_MS,
+    );
+  });
+
+  test("keeps the default bound for a chat request", () => {
+    expect(requestTimeoutMs("/v1/chat/completions")).toBe(
+      DAEMON_REQUEST_TIMEOUT_MS,
+    );
+    expect(requestTimeoutMs("/models?all=true")).toBe(DAEMON_REQUEST_TIMEOUT_MS);
   });
 });
