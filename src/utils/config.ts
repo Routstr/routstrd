@@ -1,7 +1,6 @@
 const HOME = process.env.HOME || process.env.USERPROFILE || "";
 
-import type { EnclavaMode, EnclavaTrustSpec } from "@routstr/sdk/bun";
-import { validateEnclavaTrustSpec } from "@routstr/sdk/bun";
+import type { EnclavaMode } from "@routstr/sdk/bun";
 
 export const CONFIG_DIR = process.env.ROUTSTRD_DIR || `${HOME}/.routstrd`;
 export const SOCKET_PATH = process.env.ROUTSTRD_SOCKET || `${CONFIG_DIR}/routstrd.sock`;
@@ -129,65 +128,47 @@ export interface RoutstrdConfig {
   /** Automatic update checks, startup prompts and notices. Defaults to true. */
   updateCheck?: boolean;
   /**
-   * Enclava (TEE) routing policy, absent by default (`off`, no trust). `mode`
-   * selects which origins may serve inference, wallet and refund traffic.
-   * `pins` identify the node and image release authority. The SDK combines
-   * the signed node listing and image/platform release with its safety baseline;
-   * there is no local policy file. `verifier` optionally overrides the
-   * verifier bundled with the SDK.
+   * Enclava (TEE) routing policy, absent by default (`off`). `mode` selects
+   * which origins may serve inference traffic. There is nothing else to
+   * configure: a node's identity is the listing it signs, the SDK carries the
+   * release signer and its bundled verifier, and the signed kind-8428 release
+   * names its own image.
    */
   enclava?: EnclavaDaemonConfig;
 }
 
-export const ENCLAVA_MODES = ["off", "auto", "required", "exclude"] as const satisfies readonly EnclavaMode[];
+export const ENCLAVA_MODES = ["off", "auto", "required"] as const satisfies readonly EnclavaMode[];
 
 /**
- * Validated `enclava` config section. There is nothing to pin: the signed
- * listing names its own address, the SDK carries the release signer, and the
- * signed release names its own image. Only the routing policy and an optional
- * verifier override are configuration.
+ * Validated `enclava` config section: the routing policy and nothing else.
+ *
+ * A pin list is deliberately absent. Coverage comes from the signed 38421
+ * listings discovery already holds, so there is no origin set a config file
+ * could disagree with, and no verifier override to load: the SDK always uses
+ * the verifier bundled with its own build.
  */
 export interface EnclavaDaemonConfig {
   mode: EnclavaMode;
-  /** Optional override of the verifier bundled with the SDK. */
-  verifier?: EnclavaTrustSpec["verifier"];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** Retired pin fields are refused by name; silence would read as acceptance. */
-const RETIRED_ENCLAVA_FIELDS: Record<string, string> = {
-  enabled: "set enclava.mode instead (off by default)",
-  teeRequired: "set enclava.mode instead (off by default)",
-  pins:
-    "Enclava no longer takes pins. The node's signed listing supplies its own " +
-    "address, the SDK supplies the release signer, and the signed kind-8428 " +
-    "release names its own image. Keep only enclava.mode (and optionally verifier).",
-};
-
 /**
- * Validate the `enclava` section. Pure: no file I/O, no hashing; trust shape
- * is delegated to the SDK. Throws a TypeError naming the offending field.
+ * Validate the `enclava` section. Pure: no file I/O, no hashing.
  *
- * `required` needs no pin list: every discovered origin is a candidate, and
- * each request must show a live proof that matches a team-signed release.
- * Which origins actually qualify is answered by appraisal, not by config.
+ * `required` needs no pin list: every discovered origin that publishes an
+ * enclave claim is a candidate, and each request must show a live proof that
+ * matches a team-signed release. Which origins actually qualify is answered by
+ * appraisal, not by config.
  */
 export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
   if (raw === undefined || raw === null) return { mode: "off" };
   if (!isRecord(raw)) throw new TypeError("config.enclava must be an object");
-  for (const [field, hint] of Object.entries(RETIRED_ENCLAVA_FIELDS)) {
-    if (field in raw) throw new TypeError(`config.enclava.${field} is not supported; ${hint}`);
-  }
   if (typeof raw.mode !== "string" || !ENCLAVA_MODES.includes(raw.mode as EnclavaMode)) {
     throw new TypeError(`config.enclava.mode must be one of ${ENCLAVA_MODES.join(", ")}`);
   }
-  const mode = raw.mode as EnclavaMode;
-  const { verifier } = raw as unknown as EnclavaDaemonConfig;
-  if (verifier === undefined) return { mode };
-  const validated = validateEnclavaTrustSpec({ verifier, pins: [] });
-  return { mode, ...(validated.verifier && { verifier: validated.verifier }) };
+  return { mode: raw.mode as EnclavaMode };
 }
 
 /**

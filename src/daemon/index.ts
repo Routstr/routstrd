@@ -14,7 +14,7 @@ import {
 // against a different copy than the transport it is handed. ModelManager
 // here is BunModelManager, which gives persistent Nostr event storage
 // (eventStoreDbPath) its SQLite-backed factory.
-import { ModelManager, createBunSqliteRequestLifecycleDriver, createEnclavaTransport, loadEnclavaTrust } from "@routstr/sdk/bun";
+import { ModelManager, createBunSqliteRequestLifecycleDriver, createEnclavaTransport } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
 import { primeEnclavaOrLog as runPrimingOrLog, primeEnclavaProviders as reportPriming } from "./enclava";
 import type { SdkLogger } from "@routstr/sdk/bun";
@@ -119,18 +119,11 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       })
     : undefined;
 
-  // Load host trust before anything is written: a bad verifier override must
-  // fail startup with config.json exactly as the operator left it, the same
-  // guarantee the loader gives for an unparseable file. Pins carry identity
-  // only; loading them is not a check of the signed events or a live appraisal.
-  // This needs only the already-validated section, no adapters, and runs under
-  // `off` too so a later `providers tee required` needs no restart.
-  // Nothing per-origin is loaded here. The verifier may be overridden, and the
-  // rest is decided per request: the node signs its own listing, the SDK
-  // supplies the release signer, and the signed release names its own image.
-  const enclavaVerifier = config.enclava?.verifier
-    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: [] })
-    : undefined;
+  // Nothing is loaded from the host: there is no verifier override and no pin
+  // list any more. A node's identity is the listing it signs, the SDK carries
+  // the release signer and its own bundled verifier, and the signed release
+  // names its own image. The mode alone decides which admission policy later
+  // requests are graded under.
   startupProgress(
     config.enclava && config.enclava.mode !== "off"
       ? `Enclava: mode ${config.enclava.mode}; every attested origin is appraised per request, ` +
@@ -177,22 +170,22 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const mintDiscovery = new MintDiscovery(discoveryAdapter, {
     logger: daemonSdkLogger,
   });
-  // Always present, so switching to `required` needs no restart. The verifier
-  // behind it is loaded lazily on first appraisal, so an `off` daemon pays
-  // nothing for carrying it.
+  // Always present, so switching to `required` needs no restart. Coverage is
+  // every origin that publishes an enclave claim, and the SDK's verifier is
+  // loaded lazily on its first appraisal, so an `off` daemon pays nothing for
+  // carrying this. No pins and no appraiser are passed: a pin would only carry
+  // transport budgets now, and the bundled verifier is the only one we use.
   const enclavaTransport = createEnclavaTransport({
-    pins: [],
     modelManager,
     discoveryAdapter,
-    ...(config.enclava?.verifier ? { appraiser: enclavaVerifier?.[0]?.appraiser } : {}),
   });
-  // Priming appraises nothing over a socket: it loads the signed identity
-  // each pinned origin must present at request time, without which `required`
-  // would refuse every request to a pinned origin. Only meaningful with pins.
-  // The client is constructed after the wallet, which is after this point in
-  // startup; every caller runs after startup, so an unassigned client here
-  // would be a wiring bug, not a normal state, and is reported rather than
-  // hidden behind a silent return.
+  // Priming appraises nothing over a socket: it loads the signed identity each
+  // candidate origin must present at request time, without which `required`
+  // would refuse a request that arrives before the first refresh. The client is
+  // constructed after the wallet, which is after this point in startup; every
+  // caller runs after startup, so an unassigned client here would be a wiring
+  // bug, not a normal state, and is reported rather than hidden behind a silent
+  // return.
   let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
     ? (force = false) => {

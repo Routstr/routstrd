@@ -1008,11 +1008,10 @@ describe("providers TEE commands", () => {
     expect(result.stdout).toContain("appraised per request");
   });
 
-  test("tee-only aliases required and forwards force; no-trust auto/exclude print warnings", async () => {
+  test("tee-only aliases required and forwards force; a daemon warning is printed", async () => {
     for (const [arg, mode, warning] of [
       ["tee-only", "required", undefined],
-      ["auto", "auto", "no pins configured; attestation is inactive"],
-      ["exclude", "exclude", "no pins configured; nothing to exclude"],
+      ["auto", "auto", "no origins discovered yet; attestation is inactive"],
     ] as const) {
       const force = mode === "required";
       const result = await runAgainstProxy(["providers", "tee", arg, ...(force ? ["--force"] : [])], () =>

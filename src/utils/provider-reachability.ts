@@ -264,7 +264,9 @@ export function formatProviderList(
 
   const lines = [
     ...(output.tee
-      ? [`TEE: ${output.tee.mode} (${output.tee.eligible.length} origin(s) appraised per request)`]
+      ? [output.tee.mode === "off"
+          ? "TEE: off (no provider is appraised for enclave proofs)"
+          : `TEE: ${output.tee.mode} (${output.tee.eligible.length} origin(s) appraised per request)`]
       : []),
     reachableCount === undefined
       ? `Providers (${totalCount} total, ${output.disabledCount} disabled):`

@@ -1,6 +1,5 @@
 import { readSessionIdentity } from "./session-identity";
 import {
-  sameEnclavaTrust,
   switchTeeMode,
   teeSurface,
   TEE_MODES,
@@ -14,7 +13,6 @@ import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
 import { StringDecoder } from "node:string_decoder";
 import {
-  checkEnclavaPinListing,
   routeRequests,
   beginRequestLifecycle,
   shouldTrackRequestLifecycle,
@@ -152,11 +150,10 @@ type DaemonDeps = {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
-  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  /** Re-prime the candidate origins' signed identities. Always present. */
   primeEnclavaProviders?: (force?: boolean) => Promise<void>;
-  /** Loaded trust pins; absent when no pins are configured. */
+  /** Whether the Enclava transport exists. Always true in a real daemon. */
   hasEnclavaTransport?: boolean;
-  /** The identity-only trust spec this process loaded at startup. */
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -497,12 +494,17 @@ function buildProviderRows(deps: DaemonDeps): ProviderRow[] {
   const mode = currentTeeMode(deps);
   const rows = baseUrlsList.map((baseUrl, discoveryIndex) => {
     const verdict = reachability[discoveryIndex];
+    // `tee` is a fact about the node, not about the mode: it asks whether this
+    // origin publishes an enclave claim, which is what the SDK's coverage
+    // decision uses. Anything else would label plain providers as TEE nodes the
+    // moment a mode was set.
+    const tee = currentTeeClaim(deps, baseUrl);
     return {
       baseUrl,
-      // No origin is configured for attestation any more: whether a provider
-      // is used under `required` is decided by appraising its own socket.
-      tee: mode !== "off",
-      teeEligible: mode !== "off",
+      tee,
+      // Under `off` no provider is graded as a TEE node at all, so none can be
+      // TEE-ineligible; in `auto`/`required` only a non-claiming provider is.
+      teeEligible: mode === "off" ? true : tee,
       disabled: inSet(disabledProviders, baseUrl),
       manuallyDisabled: inSet(manuallyDisabled, baseUrl),
       manuallyEnabled: inSet(manuallyEnabled, baseUrl),
@@ -552,6 +554,19 @@ function currentTeeMode(deps: DaemonDeps): TeeMode {
 function currentTeeSurface(deps: DaemonDeps): TeeSurface {
   const origins: readonly string[] = deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? [];
   return teeSurface(currentTeeMode(deps), origins.map(safeOrigin).filter((o): o is string => !!o));
+}
+
+/**
+ * Whether one provider advertises an enclave at all. This is the SDK's own
+ * coverage question (`isEnclavaPinned` answers from discovered claims, not from
+ * a config list), so a plain provider is never reported as a TEE node.
+ */
+function currentTeeClaim(deps: DaemonDeps, baseUrl: string): boolean {
+  try {
+    return deps.refundClient?.isEnclavaPinned?.(baseUrl) === true;
+  } catch {
+    return false;
+  }
 }
 
 function safeOrigin(baseUrl: string): string | undefined {
@@ -806,11 +821,10 @@ export function createDaemonRequestHandler(deps: {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
-  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  /** Re-prime the candidate origins' signed identities. Always present. */
   primeEnclavaProviders?: (force?: boolean) => Promise<void>;
-  /** Loaded trust pins; absent when no pins are configured. */
+  /** Whether the Enclava transport exists. Always true in a real daemon. */
   hasEnclavaTransport?: boolean;
-  /** The identity-only trust spec this process loaded at startup. */
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -2226,7 +2240,7 @@ export function createDaemonRequestHandler(deps: {
         if (!mode) return {
           status: 400,
           payload: {
-            error: "mode must be one of off, auto, required, exclude",
+            error: "mode must be one of off, auto, required",
             error_type: "invalid_request_error",
           },
         };
@@ -2366,15 +2380,7 @@ export function createDaemonRequestHandler(deps: {
         const effectiveDisabled = new Set<string>(deps.discoveryAdapter.getDisabledProviders());
         const enabled = toEnable.filter((url) => !effectiveDisabled.has(url));
         const remainingDisabled = toEnable.filter((url) => effectiveDisabled.has(url));
-        const mode = currentTeeMode(deps);
-        const enabledButIneligible: string[] = [];
-        const eligibleEnabled = enabled.length - enabledButIneligible.length;
-        const parts = enabledButIneligible.length > 0
-          ? [`${enabledButIneligible.length} targeted provider(s) enabled but not eligible in TEE mode ${mode}.`]
-          : [`${eligibleEnabled} targeted provider(s) currently enabled.`];
-        if (enabledButIneligible.length > 0 && eligibleEnabled > 0) {
-          parts.push(`${eligibleEnabled} targeted provider(s) enabled and TEE-eligible.`);
-        }
+        const parts = [`${enabled.length} targeted provider(s) currently enabled.`];
         if (hasLabels) {
           parts.push(`Review-label opt-in requested: ${labels.join(", ")}. Manual overrides and default labels are preserved.`);
         }
@@ -2388,7 +2394,6 @@ export function createDaemonRequestHandler(deps: {
             output: {
               message: parts.join(" "),
               enabled,
-              ...(enabledButIneligible.length > 0 ? { enabledButIneligible } : {}),
               remainingDisabled,
               skipped: skippedIndices,
               matchedUrls: labelMatch?.matchedUrls ?? [],

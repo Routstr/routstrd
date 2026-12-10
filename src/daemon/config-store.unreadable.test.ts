@@ -105,23 +105,21 @@ describe("loadDaemonConfig (F1)", () => {
     expect(readdirSync(join(file, "..")).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
-  test("(c) a legacy enclava.enabled key is a load failure, cached like any other", async () => {
+  test("(c) an unusable enclava.mode is a load failure, cached like any other", async () => {
     const { store, file } = await freshStore();
-    const legacy = JSON.stringify({ port: 9001, enclava: { enabled: true } }, null, 2);
+    const legacy = JSON.stringify({ port: 9001, enclava: { mode: "exclude" } }, null, 2);
     writeFileSync(file, legacy);
-    await expect(store.loadDaemonConfig()).rejects.toThrow(/enclava\.enabled.*enclava\.mode/);
+    await expect(store.loadDaemonConfig()).rejects.toThrow(/enclava\.mode must be one of/);
     expect(store.cachedConfigError()).toBeInstanceOf(store.ConfigUnreadableError);
     expect(readFileSync(file, "utf-8")).toBe(legacy);
   });
 
-  test("a pin block on disk is refused by name, not silently dropped", async () => {
+  test("a mode-only enclava section loads unchanged", async () => {
     const { store, file } = await freshStore();
-    const original = JSON.stringify({ enclava: { mode: "required", pins: [{
-      origin: "https://provider.example", coordinate: `38421:${"ab".repeat(32)}:3`, releasePubkey: "cd".repeat(32),
-      imageRepository: "ghcr.io/routstr/core", policyPath: "/old/policy.json", policySha256: "ef".repeat(32),
-    }] } });
+    const original = JSON.stringify({ enclava: { mode: "required" } }, null, 2);
     writeFileSync(file, original);
-    await expect(store.loadDaemonConfig()).rejects.toThrow(/config\.enclava\.pins is not supported/);
+    const loaded = await store.loadDaemonConfig();
+    expect(loaded.enclava).toEqual({ mode: "required" });
     expect(readFileSync(file, "utf-8")).toBe(original);
   });
 
@@ -181,22 +179,12 @@ describe("loadDaemonConfig (F1)", () => {
 });
 
 describe("startup with an unreadable config (subprocess)", () => {
-  test("a wrong verifier override hash refuses startup before config write-back", async () => {
+  test("an unusable enclava.mode refuses startup and leaves config.json byte-identical", async () => {
     const dir = tempDir();
     const file = join(dir, "config.json");
-    // Both artifacts exist; only the JS digest is wrong, so the failure is the
-    // hash check and not a missing file.
-    writeFileSync(join(dir, "verifier.js"), "not the verifier");
-    writeFileSync(join(dir, "verifier.wasm"), "not wasm either");
-    const { createHash } = await import("node:crypto");
-    const digest = (name: string) => createHash("sha256").update(readFileSync(join(dir, name))).digest("hex");
-    const config = JSON.stringify({
-      port: 8008,
-      enclava: {
-        mode: "off",
-        verifier: { jsPath: join(dir, "verifier.js"), jsSha256: "0".repeat(64), wasmPath: join(dir, "verifier.wasm"), wasmSha256: digest("verifier.wasm") },
-      },
-    }, null, 2);
+    // There is no verifier override to hash any more, so the section's only
+    // failure mode is the mode itself; it must refuse before write-back.
+    const config = JSON.stringify({ port: 8008, enclava: { mode: "exclude" } }, null, 2);
     writeFileSync(file, config);
     const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts")], {
       env: { ...process.env, ROUTSTRD_DIR: dir },
@@ -205,10 +193,7 @@ describe("startup with an unreadable config (subprocess)", () => {
     const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
     expect(exitCode).toBe(1);
     expect(stderr).toContain("Failed to start Routstr daemon");
-    expect(stderr).toContain("SHA-256 mismatch");
-    expect(stderr).toContain("verifier.js");
-    // The write-back of port/host/provider runs after trust loading; a hash
-    // failure must never reach it.
+    expect(stderr).toContain("enclava.mode must be one of");
     expect(readFileSync(file, "utf-8")).toBe(config);
   }, 30_000);
 
@@ -231,20 +216,25 @@ describe("startup with an unreadable config (subprocess)", () => {
     expect(readFileSync(file, "utf-8")).toBe(corrupt);
   }, 30_000);
 
-  test("a legacy enclava.enabled key refuses startup and leaves config.json byte-identical", async () => {
+  test("a mode-only enclava section is honoured at startup", async () => {
     const dir = tempDir();
     const file = join(dir, "config.json");
-    const legacy = JSON.stringify({ port: 8008, enclava: { enabled: true } }, null, 2);
-    writeFileSync(file, legacy);
+    writeFileSync(file, JSON.stringify({ port: 8008, enclava: { mode: "required" } }, null, 2));
     const proc = Bun.spawn([process.execPath, join(import.meta.dir, "index.ts")], {
       env: { ...process.env, ROUTSTRD_DIR: dir },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "pipe",
     });
-    const [stderr, exitCode] = await Promise.all([new Response(proc.stderr).text(), proc.exited]);
-    expect(exitCode).toBe(1);
-    expect(stderr).toContain("enclava.enabled");
-    expect(readFileSync(file, "utf-8")).toBe(legacy);
+    // The daemon may still fail for want of a fully provisioned wallet dir;
+    // what matters here is that config validation and the Enclava line, which
+    // precede that, accept a mode-only section with no pins or verifier.
+    const [stdout, stderr] = await Promise.all([
+      new Response(proc.stdout).text(), new Response(proc.stderr).text(), proc.exited,
+    ]);
+    // Startup progress is stdout; failures are stderr.
+    expect(stdout).toContain("Enclava: mode required");
+    expect(`${stdout}${stderr}`).not.toContain("enclava.mode must be one of");
+    expect(JSON.parse(readFileSync(file, "utf-8")).enclava).toEqual({ mode: "required" });
   }, 30_000);
 });

@@ -222,8 +222,8 @@ routstrd cooldowns --reset
 ### Enclava TEE routing
 
 Use `routstrd providers tee` to see the running daemon's mode and how many
-discovered origins attestation applies to. `routstrd providers list` marks those
-rows separately from review and reachability status.
+discovered origins attestation applies to. `routstrd providers list` marks the
+rows that advertise an enclave separately from review and reachability status.
 
 **There is nothing to pin.** A node's identity is in the `38421` listing it signs;
 the release signer is the SDK's own Routstr pubkey (the key reviews come from);
@@ -238,8 +238,7 @@ section is a routing policy, nothing more:
 | --- | --- |
 | `off` (default) | No TEE restriction or appraisal. |
 | `auto` | Appraise a connection when the selected origin publishes an admitted enclave listing; undiscovered or unattested nodes route normally. |
-| `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin may qualify; nothing has to be approved in advance. |
-| `exclude` | Accepted for compatibility; currently identical to `auto`. |
+| `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin that publishes an enclave claim may qualify; nothing has to be approved in advance. |
 
 Set the mode with `routstrd providers tee <mode>`. The running daemon saves it
 for the next restart. The switch does no network work: it does not query Nostr
@@ -274,15 +273,8 @@ tag or an expired release is not sufficient. Packaging the daemon for release
 also requires updating the lockfile against the published SDK and verifying a
 clean frozen install.
 
-Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
-your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
-`wasmPath`, and `wasmSha256`. At startup the daemon checks any override files
-against their hashes before saving config. Restart after changing the verifier;
-switching modes does not reload it.
-
-The daemon refuses a config that still carries `pins`, `enabled` or
-`teeRequired` by name, so an old file fails loudly instead of silently changing
-what "approved" means. Delete the block and keep `enclava.mode`.
+The daemon always uses the verifier bundled with `@routstr/sdk`; there is no
+verifier override and no local policy file to configure.
 
 The daemon's npm package and its standalone release archives embed the SDK's
 Enclava verifier, so they ship its MIT license and third-party notices as

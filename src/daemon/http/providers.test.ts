@@ -643,7 +643,10 @@ describe("POST /providers/enable (review labels)", () => {
     const res = await call(handler, "POST", "/providers/enable", { indices: [2] });
     const out = res.json().output;
     expect(out.enabled).toEqual([PROVIDER_B]);
-    expect(out.enabledButIneligible).toBeUndefined();
+    // The enable path reports enablement only. TEE eligibility is a property of
+    // the node's own claim, so there is no "enabled but ineligible" set to
+    // report and the field no longer exists.
+    expect("enabledButIneligible" in out).toBe(false);
     expect(out.message).toContain("currently enabled");
   });
 

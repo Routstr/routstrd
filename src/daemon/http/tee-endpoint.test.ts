@@ -3,7 +3,6 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadEnclavaTrust, type EnclavaProviderPin } from "@routstr/sdk/bun";
 import { finalizeEvent, getPublicKey } from "nostr-tools";
 import { createDaemonRequestHandler } from "./index";
 import type { TeeMode } from "../enclava";
@@ -50,13 +49,16 @@ function makeRes() {
 }
 
 /** A client stub that records the mode it is told to hold. */
-function clientStub(initial: TeeMode = "off") {
+function clientStub(initial: TeeMode = "off", claims: string[] = ["https://a.example"]) {
   let mode = initial;
   return {
     getEnclavaMode: () => mode,
     setEnclavaMode: (next: typeof mode) => {
       mode = next;
     },
+    // Coverage comes from discovery claims, never from a config list: `b` does
+    // not advertise an enclave, so it must not be reported as a TEE node.
+    isEnclavaPinned: (baseUrl: string) => claims.includes(new URL(baseUrl).origin),
     primeEnclavaProviders: mock(async () => { throw new Error("the switch must not prime"); }),
   };
 }
@@ -172,10 +174,10 @@ describe("POST /providers/tee", () => {
     } });
     const [first, second] = await Promise.all([
       handle("POST", "/providers/tee", { mode: "auto" }),
-      handle("POST", "/providers/tee", { mode: "exclude" }),
+      handle("POST", "/providers/tee", { mode: "required" }),
     ]);
     expect([first.status, second.status]).toEqual([200, 200]);
-    expect(persisted).toEqual(["auto", "exclude"]);
+    expect(persisted).toEqual(["auto", "required"]);
     expect(client.getEnclavaMode()).toBe(persisted.at(-1)!);
   });
 
@@ -225,11 +227,36 @@ describe("the tee surface is additive", () => {
     }
     expect(output.tee.mode).toBe("required");
     expect(output.tee.eligible).toEqual(["https://a.example", "https://b.example"]);
-    // Attestation applies to every discovered row under any non-off mode.
+    // `tee` is a fact about the node: only the claiming origin is a TEE node.
     expect(output.providers).toMatchObject([
       { baseUrl: "https://a.example/", tee: true, teeEligible: true },
-      { baseUrl: "https://b.example/", tee: true, teeEligible: true },
+      { baseUrl: "https://b.example/", tee: false, teeEligible: false },
     ]);
+  });
+
+  it("off never marks a provider TEE-ineligible", async () => {
+    // Under `off` nothing is graded for attestation. Reporting
+    // `teeEligible: false` would claim a restriction the daemon is not applying.
+    const client = clientStub("off", []);
+    const { handle } = harness({ client });
+    const output = (await handle("GET", "/providers?all=1")).json().output;
+    expect(output.providers.length).toBeGreaterThan(0);
+    for (const row of output.providers) {
+      expect(row.tee).toBe(false);
+      expect(row.teeEligible).toBe(true);
+    }
+  });
+
+  it("off reports no eligible origins and no provider as a TEE node", async () => {
+    const client = clientStub("off");
+    const { handle } = harness({ client });
+    const res = await handle("GET", "/providers?all=1");
+    const output = res.json().output;
+    expect(output.tee).toEqual({ mode: "off", eligible: [] });
+    // Under `off` nothing is graded for attestation, so nothing is ineligible.
+    for (const row of output.providers) {
+      expect(row.teeEligible).toBe(true);
+    }
   });
 });
 
@@ -274,7 +301,7 @@ async function withRestartDaemon(run: (ctx: {
 it("persists a mode through an actual daemon restart without any trust set", async () => {
   await withRestartDaemon(async ({ file, url, start }) => {
     expect((await start()).mode).toBe("off");
-    for (const mode of ["required", "auto", "exclude", "off"] as const) {
+    for (const mode of ["required", "auto", "off"] as const) {
       const switched = await fetch(url, {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode }),
       });
@@ -287,16 +314,15 @@ it("persists a mode through an actual daemon restart without any trust set", asy
   });
 }, 20_000);
 
-it("refuses a refused-mode edit the daemon cannot honour, and never rewrites the file", async () => {
-  await withRestartDaemon(async ({ file, url, start }) => {
+it("loads each mode from config.json on a real process start", async () => {
+  await withRestartDaemon(async ({ file, start }) => {
     const base = JSON.parse(await readFile(file, "utf8"));
-    // A pin block is refused by name: the daemon cannot silently drop a trust
-    // set an operator wrote, and there is nothing for it to honour.
-    const edited = JSON.stringify({ ...base, enclava: { mode: "off", pins: [{ origin: "https://a.example" }] } });
-    await writeFile(file, edited);
-    // Startup refuses the invalid section rather than rewriting it.
-    await expect(start()).rejects.toThrow(/config\.enclava\.pins is not supported/);
-    expect(await readFile(file, "utf8")).toBe(edited);
-    void url;
+    // The load path is exercised directly: `{ "mode": ... }` and nothing else
+    // is a complete Enclava section, so a hand-written file needs no
+    // migration and no pin list to be honoured.
+    for (const mode of ["required", "auto", "required", "off"] as const) {
+      await writeFile(file, JSON.stringify({ ...base, enclava: { mode } }));
+      expect((await start()).mode).toBe(mode);
+    }
   });
-}, 20_000);
+}, 25_000);
