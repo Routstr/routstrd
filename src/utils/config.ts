@@ -141,83 +141,53 @@ export interface RoutstrdConfig {
 
 export const ENCLAVA_MODES = ["off", "auto", "required", "exclude"] as const satisfies readonly EnclavaMode[];
 
-/** Validated `enclava` config section; `verifier`/`pins` mirror the SDK trust spec. */
+/**
+ * Validated `enclava` config section. There is nothing to pin: the signed
+ * listing names its own address, the SDK carries the release signer, and the
+ * signed release names its own image. Only the routing policy and an optional
+ * verifier override are configuration.
+ */
 export interface EnclavaDaemonConfig {
   mode: EnclavaMode;
   /** Optional override of the verifier bundled with the SDK. */
   verifier?: EnclavaTrustSpec["verifier"];
-  pins?: EnclavaTrustSpec["pins"];
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** A config edit can remove pins while the daemon still has startup trust. */
-export class MissingEnclavaPinsError extends TypeError {}
+/** Retired pin fields are refused by name; silence would read as acceptance. */
+const RETIRED_ENCLAVA_FIELDS: Record<string, string> = {
+  enabled: "set enclava.mode instead (off by default)",
+  teeRequired: "set enclava.mode instead (off by default)",
+  pins:
+    "Enclava no longer takes pins. The node's signed listing supplies its own " +
+    "address, the SDK supplies the release signer, and the signed kind-8428 " +
+    "release names its own image. Keep only enclava.mode (and optionally verifier).",
+};
 
 /**
  * Validate the `enclava` section. Pure: no file I/O, no hashing; trust shape
  * is delegated to the SDK. Throws a TypeError naming the offending field.
  *
- * Matrix (design §7.2): no key or `{ mode: "off" }` → `off`, no trust. `off`,
- * `auto` and `exclude` may exist with or without trust. `required` without
- * at least one pin is invalid at load time: fail closed here
- * rather than letting a daemon start in a mode it cannot honour. The legacy
- * `enabled` / `teeRequired` keys are rejected rather than ignored, since
- * nothing was released and a silently ignored setting reads as "on".
+ * `required` needs no pin list: every discovered origin is a candidate, and
+ * each request must show a live proof that matches a team-signed release.
+ * Which origins actually qualify is answered by appraisal, not by config.
  */
 export function validateEnclavaConfig(raw: unknown): EnclavaDaemonConfig {
   if (raw === undefined || raw === null) return { mode: "off" };
   if (!isRecord(raw)) throw new TypeError("config.enclava must be an object");
-  for (const legacy of ["enabled", "teeRequired"]) {
-    if (legacy in raw) {
-      throw new TypeError(
-        `config.enclava.${legacy} is not supported; set enclava.mode to one of ` +
-          `${ENCLAVA_MODES.join(", ")} (off by default)`,
-      );
-    }
+  for (const [field, hint] of Object.entries(RETIRED_ENCLAVA_FIELDS)) {
+    if (field in raw) throw new TypeError(`config.enclava.${field} is not supported; ${hint}`);
   }
   if (typeof raw.mode !== "string" || !ENCLAVA_MODES.includes(raw.mode as EnclavaMode)) {
     throw new TypeError(`config.enclava.mode must be one of ${ENCLAVA_MODES.join(", ")}`);
   }
   const mode = raw.mode as EnclavaMode;
-  const { verifier, pins } = raw as unknown as EnclavaDaemonConfig;
-  if (verifier !== undefined && !isRecord(verifier)) {
-    throw new TypeError("config.enclava.verifier must be an object");
-  }
-  if (pins !== undefined && !Array.isArray(pins)) {
-    throw new TypeError("config.enclava.pins must be an array");
-  }
-  // Never silently ignore a previously pinned local policy.
-  if (Array.isArray(pins)) {
-    pins.forEach((pin, index) => {
-      if (!isRecord(pin)) throw new TypeError(`config.enclava.pins[${index}] must be an object`);
-      for (const legacy of ["policyPath", "policySha256"]) {
-        if (legacy in pin) {
-          throw new TypeError(
-            `config.enclava.pins[${index}].${legacy} is no longer supported. Remove policyPath and policySha256 ` +
-              "from every pin; keep origin, coordinate, releasePubkey and imageRepository. " +
-              "The SDK checks the node operator's 38421 listing and the Routstr team's 8428 image/platform release against SDK safety rules.",
-          );
-        }
-      }
-    });
-  }
-  const hasPins = Array.isArray(pins) && pins.length > 0;
-  if (!hasPins) {
-    if (verifier !== undefined) {
-      throw new MissingEnclavaPinsError("config.enclava.pins must not be empty when a verifier is configured");
-    }
-    if (mode === "required") {
-      throw new MissingEnclavaPinsError(
-        "config.enclava: mode required needs at least one enclava.pins entry, or choose auto/exclude/off",
-      );
-    }
-    return { mode };
-  }
-  // The SDK is the authority on pin and verifier shape.
-  const validated = validateEnclavaTrustSpec({ ...(verifier ? { verifier } : {}), pins });
-  return { mode, ...(validated.verifier && { verifier: validated.verifier }), pins: validated.pins };
+  const { verifier } = raw as unknown as EnclavaDaemonConfig;
+  if (verifier === undefined) return { mode };
+  const validated = validateEnclavaTrustSpec({ verifier, pins: [] });
+  return { mode, ...(validated.verifier && { verifier: validated.verifier }) };
 }
 
 /**

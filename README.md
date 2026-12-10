@@ -221,54 +221,44 @@ routstrd cooldowns --reset
 
 ### Enclava TEE routing
 
-Use `routstrd providers tee` to see the running daemon’s mode, approved origins,
-local identity checks, and the number of origins allowed by that TEE policy.
-`routstrd providers list` marks pinned and TEE-ineligible rows separately from
-review and reachability status.
+Use `routstrd providers tee` to see the running daemon's mode and how many
+discovered origins attestation applies to. `routstrd providers list` marks those
+rows separately from review and reachability status.
+
+**There is nothing to pin.** A node's identity is in the `38421` listing it signs;
+the release signer is the SDK's own Routstr pubkey (the key reviews come from);
+and the signed `8428` release names its own image and digest. The `enclava`
+section is a routing policy, nothing more:
+
+```json
+"enclava": { "mode": "required" }
+```
 
 | Mode | Routing policy |
 | --- | --- |
-| `off` (default) | No TEE restriction or appraisal, even for pinned origins. |
-| `auto` | No TEE restriction; appraise the connection when a pinned origin is selected. Without pins, attestation is inactive. |
-| `required` (`tee-only`) | Select only pinned origins and fail closed if attestation fails. Requires configured trust and at least one pin. |
-| `exclude` | Do not route to pinned origins. Without pins, there is nothing to exclude. |
+| `off` (default) | No TEE restriction or appraisal. |
+| `auto` | Appraise a connection when the selected origin publishes an admitted enclave listing; undiscovered or unattested nodes route normally. |
+| `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin may qualify; nothing has to be approved in advance. |
+| `exclude` | Accepted for compatibility; currently identical to `auto`. |
 
 Set the mode with `routstrd providers tee <mode>`. The running daemon saves it
 for the next restart. The switch does no network work: it does not query Nostr
-relays, contact providers or mints, or perform an appraisal. For `required` it
-checks signed identity evidence already stored locally and leaves explicitly
-disabled providers disabled. If the evidence is missing or does not match,
-`--force` can save the policy anyway; it does not bypass request-time attestation.
-An appraisal applies only to the connection on which it was performed.
+relays, contact providers or mints, or perform an appraisal. It also cannot
+fail for want of configuration, because there is none to be missing. An
+appraisal applies only to the connection on which it was performed.
 
 The switch applies to future requests; in-flight requests keep the policy they
 started with. Mode governs routing, not payments or spending limits. For example,
-a refund of an existing balance at an unpinned provider can still go out over an
-unattested connection in `required` mode.
-
-Configure `enclava.pins` in `~/.routstrd/config.json` with the identities you
-approve. Each pin is `origin`, `coordinate`, `releasePubkey`, and
-`imageRepository`; no policy file, release id or verifier path is involved:
-
-```json
-"enclava": {
-  "mode": "off",
-  "pins": [{
-    "origin": "https://provider.example",
-    "coordinate": "38421:<hex node pubkey>:<d>",
-    "releasePubkey": "<hex release signer>",
-    "imageRepository": "ghcr.io/routstr/core"
-  }]
-}
-```
+a refund of an existing balance at a node that does not attest can still go out
+over an unattested connection in `required` mode.
 
 The user does **not** create or download a local policy file. The daemon delegates attestation to the Routstr SDK:
 
 | Source | What it supplies |
 | --- | --- |
-| Routstr team’s signed `8428` release | The digest in the pinned image repository, the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
-| Node operator’s signed `38421` listing | The pinned coordinate advertises the origin and carries the three-element `["attestation", "enclava-tee", origin]` tag; the release is resolved per request and is not pinned by event id. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. |
-| Routstr SDK | The global safety baseline, including hardware trust roots, required checks and TLS channel binding. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
+| Routstr team’s signed `8428` release | The image reference and digest (the record names its own repository), the exact build identity, and compatible platform expectations (measurement, runtime, platform release, sidecar digests and platform policy-signing key). CI produces the candidate; the team signs per image, **not per node**. An optional signed `not_after` limits acceptance; publishing a replacement is not immediate revocation. |
+| Node operator’s signed `38421` listing | The listing advertises the origin and carries the three-element `["attestation", "enclava-tee", origin]` tag. Its address (author + `d`) is derived from the event itself, so no client restates it. The operator also signs `["enclava-node-v1", origin, orgId, appId, orgKeyringSha256]` in that listing. The live deployment must match these identity values; the Routstr team does not approve the node or sign them. A later version of the listing that withdraws the tags supersedes the earlier one and is not accepted. |
+| Routstr SDK | The global safety baseline, including hardware trust roots, required checks, TLS channel binding, and the release signer. A release cannot weaken the baseline. The live proof is checked against the expected values, not used to choose them. |
 
 The SDK combines the signed inputs into `enclava-trust-policy-v1` for the
 bundled verifier. The node tag supplies its organization, application and
@@ -277,25 +267,22 @@ proof or pin an exact deployment ID. The node operator can redeploy the same
 app without asking the Routstr team to sign another release.
 
 **Rollout:** the image publisher must produce the v2 release with the signed
-platform and build facts. The node operator must publish the node tag for the
-same origin; the release is resolved from the signed listing per request. A legacy image-only release,
-missing node tag or expired release is not sufficient. Passing the local
-`providers tee` identity check is not a successful live appraisal. Packaging
-the daemon for release also requires updating the lockfile against the
-published SDK and verifying a clean frozen install.
+platform and build facts. The node operator must publish the attestation tag and
+node tuple for the origin it serves; the release is resolved from the attested
+digest and measurement per request. A legacy image-only release, a missing node
+tag or an expired release is not sufficient. Packaging the daemon for release
+also requires updating the lockfile against the published SDK and verifying a
+clean frozen install.
 
 Omit `enclava.verifier` to use the verifier bundled with `@routstr/sdk`. To use
 your own verifier, supply all four override fields: `jsPath`, `jsSha256`,
-`wasmPath`, and `wasmSha256`. At startup, even in `off`, the daemon loads the
-pins and checks any override files against their hashes before saving config.
-Restart after changing trust material; switching modes does not reload it. A
-switch to `required` refuses with `409` (`tee_requires_restart`) when
-`config.json` no longer matches the trust this process loaded, and when the
-file has no pins at all (`tee_requires_trust`).
+`wasmPath`, and `wasmSha256`. At startup the daemon checks any override files
+against their hashes before saving config. Restart after changing the verifier;
+switching modes does not reload it.
 
-`policyPath` and `policySha256` are gone: a pin is an identity, not a policy
-copy. The daemon refuses a pin that still carries either field so the migration
-is explicit rather than a silent change of what "approved" means.
+The daemon refuses a config that still carries `pins`, `enabled` or
+`teeRequired` by name, so an old file fails loudly instead of silently changing
+what "approved" means. Delete the block and keep `enclava.mode`.
 
 The daemon's npm package and its standalone release archives embed the SDK's
 Enclava verifier, so they ship its MIT license and third-party notices as

@@ -263,7 +263,9 @@ export function formatProviderList(
   const statusWidth = Math.max(...rows.map((row) => row.status.length), 0);
 
   const lines = [
-    ...(output.tee ? [`TEE: ${output.tee.mode} (${output.tee.pinned.length} pinned)`] : []),
+    ...(output.tee
+      ? [`TEE: ${output.tee.mode} (${output.tee.eligible.length} origin(s) appraised per request)`]
+      : []),
     reachableCount === undefined
       ? `Providers (${totalCount} total, ${output.disabledCount} disabled):`
       : `Providers (${reachableCount} reachable of ${totalCount} discovered, ${output.disabledCount} disabled):`,
@@ -271,7 +273,7 @@ export function formatProviderList(
   ];
   for (const row of rows) {
     const index = String(row.index).padStart(indexWidth);
-    const tee = `${row.tee ? " [TEE pin]" : ""}${row.teeEligible === false ? " [TEE-ineligible]" : ""}`;
+    const tee = `${row.tee ? " [TEE]" : ""}${row.teeEligible === false ? " [TEE-ineligible]" : ""}`;
     lines.push(`  [${index}] ${row.status.padEnd(statusWidth)}  ${row.baseUrl}${tee}`);
   }
 

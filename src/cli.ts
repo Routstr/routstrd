@@ -2332,7 +2332,7 @@ providersCmd
 providersCmd
   .command("tee [mode]")
   .description("Show or set routing policy (off, auto, required, exclude; tee-only means required)")
-  .option("--force", "Switch to required even if local pin identity checks fail")
+  .option("--force", "Accepted for compatibility; nothing is pinned to check")
   .action(async (arg: string | undefined, { force }: { force?: boolean }) => {
     // Do not auto-start: startup may contact discovery relays. This command
     // only examines or updates policy on an already-running daemon.
@@ -2340,15 +2340,10 @@ providersCmd
       if (force) throw new Error("--force requires a mode.");
       const result = await callDaemon("/providers/tee");
       if (result.error) throw new Error(result.error);
-      const output = result.output as TeeSurface & { identities: EnclavaPinIdentityCheck[] };
-      console.log(`TEE: ${output.mode} (${output.pinned.length} pinned)`);
-      console.log(`TEE-eligible origins: ${output.eligible.length}`);
-      console.log(output.pinned.length ? "Approved origins (stored identity evidence only):" : "No pins configured.");
-      for (const identity of output.identities) {
-        console.log(identity.ok
-          ? `  - ${identity.origin}: verified (listing ${identity.listingId})`
-          : `  - ${identity.origin}: ${identity.code} — ${identity.reason}`);
-      }
+      const output = result.output as TeeSurface;
+      console.log(`TEE: ${output.mode}`);
+      console.log(`${output.eligible.length} discovered origin(s); each is appraised per request ` +
+        "against a Routstr-signed image release.");
       return;
     }
 

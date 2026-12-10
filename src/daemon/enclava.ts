@@ -67,86 +67,47 @@ export function checkEnclavaIdentities<Pin>(
   });
 }
 
-export function isTeeEligible(mode: TeeMode, pinned: boolean): boolean {
-  return mode === "required" ? pinned : mode === "exclude" ? !pinned : true;
-}
-
-/** `tee: { mode, pinned, eligible }` for /status and /providers. */
+/**
+ * `tee: { mode, eligible }` for /status and /providers.
+ *
+ * There is no separate "pinned" set to report: an origin is eligible when the
+ * mode admits it, and under `required` each of those still has to pass its own
+ * appraisal before a request is written. Naming a subset here would restate a
+ * configuration the daemon no longer has.
+ */
 export interface TeeSurface {
   mode: TeeMode;
-  pinned: string[];
   eligible: string[];
 }
 
-export function teeSurface(
-  mode: TeeMode,
-  pinnedOrigins: readonly string[],
-  allOrigins: readonly string[],
-): TeeSurface {
-  const pinned = [...pinnedOrigins];
-  const eligible = allOrigins.filter((origin) => isTeeEligible(mode, pinned.includes(origin)));
-  return { mode, pinned, eligible: [...new Set(eligible)] };
+export function teeSurface(mode: TeeMode, allOrigins: readonly string[]): TeeSurface {
+  // Every mode admits every discovered origin here; the difference is what
+  // happens at request time, which is an appraisal, not an origin filter.
+  return { mode, eligible: [...new Set(allOrigins)] };
 }
 
 /**
- * The trust a running daemon actually loaded: identity-only pins plus the
- * optional verifier override. Switching to `required` must not vouch for a
- * trust set the process never loaded, so this is compared with config.json.
+ * The only trust a running daemon can load: an optional verifier override.
+ * Pins are gone, so there is no per-origin trust set to compare against
+ * config.json, and no restart requirement for an origin list.
  */
 export interface EnclavaLoadedTrust {
-  pins: readonly {
-    origin: string;
-    coordinate: string;
-    releasePubkey: string;
-    imageRepository: string;
-    ttlMs?: number;
-  }[];
   verifier?: { jsPath: string; jsSha256: string; wasmPath: string; wasmSha256: string };
 }
 
-/** config.json holds different Enclava trust than this process loaded. */
-export class EnclavaTrustChangedError extends Error {
-  constructor() {
-    super(
-      "Enclava trust in config.json differs from the trust this daemon loaded at startup. " +
-        "Restart the daemon to apply the new Enclava trust, then switch to required; nothing was changed.",
-    );
-    this.name = "EnclavaTrustChangedError";
-  }
-}
-
-const canonicalOrigin = (origin: string): string => {
-  try {
-    return new URL(origin).origin;
-  } catch {
-    return origin;
-  }
-};
-
 /**
- * Stable text for one trust set: canonical origins, pins sorted by origin, and
- * lowercase verifier hashes. Paths are compared verbatim -- resolving them here
- * would make the answer depend on the daemon's working directory.
+ * Stable text for one trust set: lowercase verifier hashes only. Paths are
+ * compared verbatim -- resolving them here would make the answer depend on the
+ * daemon's working directory.
  */
 export function normalizeEnclavaTrust(spec: EnclavaLoadedTrust | undefined): string {
-  const pins = (spec?.pins ?? [])
-    .map((pin) =>
-      JSON.stringify({
-        origin: canonicalOrigin(pin.origin),
-        coordinate: pin.coordinate,
-        releasePubkey: pin.releasePubkey,
-        imageRepository: pin.imageRepository,
-        ...(pin.ttlMs === undefined ? {} : { ttlMs: pin.ttlMs }),
-      }),
-    )
-    .sort();
   const verifier = spec?.verifier && {
     jsPath: spec.verifier.jsPath,
     jsSha256: spec.verifier.jsSha256.toLowerCase(),
     wasmPath: spec.verifier.wasmPath,
     wasmSha256: spec.verifier.wasmSha256.toLowerCase(),
   };
-  return JSON.stringify({ pins, verifier: verifier ?? null });
+  return JSON.stringify({ verifier: verifier ?? null });
 }
 
 export function sameEnclavaTrust(a: EnclavaLoadedTrust | undefined, b: EnclavaLoadedTrust | undefined): boolean {
@@ -162,18 +123,12 @@ export interface TeeSwitchOutcome {
   warning?: string;
 }
 
-export interface TeeSwitchDeps<Pin extends { origin: string }> {
+export interface TeeSwitchDeps {
   mode: TeeMode;
   force: boolean;
-  pins: readonly Pin[];
   hasTransport: boolean;
-  /** Origins the operator explicitly disabled; never overridden. */
-  manuallyDisabled: readonly string[];
-  manuallyEnabled: readonly string[];
-  /** Replace the manual-enable list (adapter and store mirror). */
-  setManuallyEnabled: (origins: string[]) => void;
-  /** Store-only SDK check of the pinned node listing and its referenced release; not a live appraisal. */
-  verify: (pin: Pin) => EnclavaPinIdentityCheck;
+  /** Origins discovery currently lists; used only to warn about an empty surface. */
+  discovered: readonly string[];
   currentMode: () => TeeMode;
   setMode: (mode: TeeMode) => void;
   /** Persist the mode; throws if the write fails. */
@@ -194,82 +149,39 @@ const SAME_ORIGIN = (a: string, b: string): boolean => {
  * the client always agree. Pure of I/O beyond the injected effects, so the
  * guarantees below are testable without starting a daemon.
  */
-export function switchTeeMode<Pin extends { origin: string }>(deps: TeeSwitchDeps<Pin>): TeeSwitchOutcome {
-  const { mode, pins } = deps;
+export function switchTeeMode(deps: TeeSwitchDeps): TeeSwitchOutcome {
+  const { mode } = deps;
 
-  // 1. §7.4 step 1: only `required` refuses without loaded trust and a pin.
-  if (mode === "required" && (!deps.hasTransport || pins.length === 0)) {
+  // `required` needs a transport, not a pin list: the origins are whatever
+  // discovery knows, and each request proves itself before it can be paid for.
+  if (mode === "required" && !deps.hasTransport) {
     return {
       status: 409,
       payload: {
-        error: "required mode needs loaded Enclava trust and at least one pinned origin",
+        error: "required mode needs the Enclava transport (restart with an enclava section)",
         error_type: "tee_requires_trust",
         mode,
       },
     };
   }
 
-  const priorEnabled = [...deps.manuallyEnabled];
-  let enableChanged = false;
-  const rollbackEnable = () => {
-    if (enableChanged) deps.setManuallyEnabled(priorEnabled);
-  };
-
   let warning: string | undefined;
-  if (mode === "auto" && pins.length === 0) warning = "no pins configured; attestation is inactive";
-  if (mode === "exclude" && pins.length === 0) warning = "no pins configured; nothing to exclude";
+  if (mode === "required" && deps.discovered.length === 0) {
+    warning = "no origins discovered yet; requests will be refused until an attested provider appears";
+  }
+  if (mode === "auto" || mode === "exclude") {
+    const hasReq = deps.discovered.length === 0;
+    if (hasReq) warning = mode === "auto"
+      ? "no origins discovered yet; attestation is inactive"
+      : "no origins discovered yet; nothing to exclude";
+  }
 
   const previousMode = deps.currentMode();
-  let modeChanged = false;
   try {
-    // 2. required: enable pinned origins that are not explicitly disabled.
-    if (mode === "required") {
-      const toEnable = pins
-        .map((pin) => pin.origin)
-        .filter((origin) => !deps.manuallyDisabled.some((url) => SAME_ORIGIN(url, origin)));
-      if (toEnable.length === 0) {
-        return {
-          status: 409,
-          payload: {
-            error: "no pinned origin would remain eligible (all are manually disabled)",
-            error_type: "tee_no_eligible_origin",
-            mode,
-          },
-        };
-      }
-      const next = [...priorEnabled];
-      for (const origin of toEnable) {
-        if (!next.some((url) => SAME_ORIGIN(url, origin))) next.push(origin);
-      }
-      if (next.length !== priorEnabled.length) {
-        enableChanged = true;
-        deps.setManuallyEnabled(next);
-      }
-
-      // 3. Local identity check: no socket, no verifier, no appraisal.
-      const findings = checkEnclavaIdentities(pins, deps.verify);
-      if (findings.length > 0 && !deps.force) {
-        rollbackEnable();
-        return {
-          status: 409,
-          payload: {
-            error: "pinned origin identity could not be verified locally; pass force to switch anyway",
-            error_type: "tee_identity_unverified",
-            mode,
-            identities: findings,
-          },
-        };
-      }
-      if (findings.length > 0) warning = "some pins failed the local identity check; requests to them may be refused";
-    }
-
-    // 4. set then persist; revert the client mode if either fails.
-    modeChanged = true;
     deps.setMode(mode);
     deps.persist(mode);
   } catch (error) {
-    if (modeChanged) deps.setMode(previousMode);
-    rollbackEnable();
+    deps.setMode(previousMode);
     return {
       status: 500,
       payload: {
@@ -285,7 +197,6 @@ export function switchTeeMode<Pin extends { origin: string }>(deps: TeeSwitchDep
     payload: {
       output: {
         mode,
-        pinned: pins.map((pin) => pin.origin),
         force: deps.force,
         ...(warning ? { warning } : {}),
         applies_to: "future requests; in-flight work keeps the mode it started with",

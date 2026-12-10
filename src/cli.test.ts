@@ -997,17 +997,15 @@ describe("npubs register bootstrap token", () => {
 describe("providers TEE commands", () => {
   const pinned = "https://pinned.example";
   const unpinned = "https://plain.example";
-  const tee = { mode: "required", pinned: [pinned], eligible: [pinned] };
+  const tee = { mode: "required", eligible: [pinned, unpinned] };
 
-  test("tee shows the mode, approved origin, local check and eligible count", async () => {
-    const result = await runAgainstProxy(["providers", "tee"], () => Response.json({ output: {
-      ...tee, identities: [{ ok: false, origin: pinned, code: "ENCLAVA_IDENTITY_MISMATCH", reason: "release changed" }],
-    } }));
+  test("tee shows the mode and how many origins are appraised per request", async () => {
+    const result = await runAgainstProxy(["providers", "tee"], () => Response.json({ output: tee }));
     expect(result.exitCode).toBe(0);
     expect(result.requests.map(({ method, path }) => [method, path])).toEqual([["GET", "/providers/tee"]]);
-    expect(result.stdout).toContain("TEE: required (1 pinned)");
-    expect(result.stdout).toContain("TEE-eligible origins: 1");
-    expect(result.stdout).toContain(`${pinned}: ENCLAVA_IDENTITY_MISMATCH — release changed`);
+    expect(result.stdout).toContain("TEE: required");
+    expect(result.stdout).toContain("2 discovered origin(s)");
+    expect(result.stdout).toContain("appraised per request");
   });
 
   test("tee-only aliases required and forwards force; no-trust auto/exclude print warnings", async () => {
@@ -1027,18 +1025,18 @@ describe("providers TEE commands", () => {
     }
   });
 
-  test("providers list labels pinned and TEE-ineligible rows", async () => {
+  test("providers list marks every row that attestation applies to", async () => {
     const result = await runAgainstProxy(["providers", "list"], () => Response.json({ output: {
       tee, disabledCount: 0, totalCount: 2,
       providers: [
         { index: 1, baseUrl: pinned, disabled: false, tee: true, teeEligible: true },
-        { index: 2, baseUrl: unpinned, disabled: false, tee: false, teeEligible: false },
+        { index: 2, baseUrl: unpinned, disabled: false, tee: true, teeEligible: true },
       ],
     } }));
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("TEE: required (1 pinned)");
-    expect(result.stdout).toContain(`${pinned} [TEE pin]`);
-    expect(result.stdout).toContain(`${unpinned} [TEE-ineligible]`);
+    expect(result.stdout).toContain("TEE: required (2 origin(s) appraised per request)");
+    expect(result.stdout).toContain(`${pinned} [TEE]`);
+    expect(result.stdout).toContain(`${unpinned} [TEE]`);
   });
 });
 

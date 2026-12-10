@@ -125,14 +125,17 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // only; loading them is not a check of the signed events or a live appraisal.
   // This needs only the already-validated section, no adapters, and runs under
   // `off` too so a later `providers tee required` needs no restart.
-  const enclavaTrust = config.enclava?.pins?.length
-    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
+  // Nothing per-origin is loaded here. The verifier may be overridden, and the
+  // rest is decided per request: the node signs its own listing, the SDK
+  // supplies the release signer, and the signed release names its own image.
+  const enclavaVerifier = config.enclava?.verifier
+    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: [] })
     : undefined;
   startupProgress(
-    enclavaTrust
-      ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
-        "signed listing and live appraisal are checked per request."
-      : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
+    config.enclava && config.enclava.mode !== "off"
+      ? `Enclava: mode ${config.enclava.mode}; every attested origin is appraised per request, ` +
+        "against a team-signed image release and the SDK's own safety baseline."
+      : "Enclava: mode off.",
   );
 
   await ensureDirs();
@@ -174,9 +177,15 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const mintDiscovery = new MintDiscovery(discoveryAdapter, {
     logger: daemonSdkLogger,
   });
-  const enclavaTransport = enclavaTrust
-    ? createEnclavaTransport({ pins: enclavaTrust, modelManager, discoveryAdapter })
-    : undefined;
+  // Always present, so switching to `required` needs no restart. The verifier
+  // behind it is loaded lazily on first appraisal, so an `off` daemon pays
+  // nothing for carrying it.
+  const enclavaTransport = createEnclavaTransport({
+    pins: [],
+    modelManager,
+    discoveryAdapter,
+    ...(config.enclava?.verifier ? { appraiser: enclavaVerifier?.[0]?.appraiser } : {}),
+  });
   // Priming appraises nothing over a socket: it loads the signed identity
   // each pinned origin must present at request time, without which `required`
   // would refuse every request to a pinned origin. Only meaningful with pins.
@@ -337,16 +346,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       refundClient,
       requestResponseLogSink,
       ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
-      ...(enclavaTrust
+      ...(enclavaTransport
         ? {
-            enclavaPins: enclavaTrust,
-            // What this process actually loaded. The mode switch compares it
-            // with config.json so `required` cannot be saved for a trust set
-            // the running transport never built.
-            enclavaTrustSpec: {
-              pins: config.enclava!.pins!,
-              ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
-            },
+            hasEnclavaTransport: true,
             enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
           }
         : {}),

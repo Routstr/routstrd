@@ -114,14 +114,14 @@ describe("loadDaemonConfig (F1)", () => {
     expect(readFileSync(file, "utf-8")).toBe(legacy);
   });
 
-  test("retired local Enclava policy pins are not silently migrated on disk", async () => {
+  test("a pin block on disk is refused by name, not silently dropped", async () => {
     const { store, file } = await freshStore();
     const original = JSON.stringify({ enclava: { mode: "required", pins: [{
       origin: "https://provider.example", coordinate: `38421:${"ab".repeat(32)}:3`, releasePubkey: "cd".repeat(32),
       imageRepository: "ghcr.io/routstr/core", policyPath: "/old/policy.json", policySha256: "ef".repeat(32),
     }] } });
     writeFileSync(file, original);
-    await expect(store.loadDaemonConfig()).rejects.toThrow(/Remove policyPath and policySha256/);
+    await expect(store.loadDaemonConfig()).rejects.toThrow(/config\.enclava\.pins is not supported/);
     expect(readFileSync(file, "utf-8")).toBe(original);
   });
 
@@ -185,7 +185,7 @@ describe("startup with an unreadable config (subprocess)", () => {
     const dir = tempDir();
     const file = join(dir, "config.json");
     // Both artifacts exist; only the JS digest is wrong, so the failure is the
-    // hash check and not a missing file. Pins carry identity only.
+    // hash check and not a missing file.
     writeFileSync(join(dir, "verifier.js"), "not the verifier");
     writeFileSync(join(dir, "verifier.wasm"), "not wasm either");
     const { createHash } = await import("node:crypto");
@@ -195,12 +195,6 @@ describe("startup with an unreadable config (subprocess)", () => {
       enclava: {
         mode: "off",
         verifier: { jsPath: join(dir, "verifier.js"), jsSha256: "0".repeat(64), wasmPath: join(dir, "verifier.wasm"), wasmSha256: digest("verifier.wasm") },
-        pins: [{
-          origin: "https://provider.example",
-          coordinate: `38421:${"ab".repeat(32)}:3`,
-          releasePubkey: "cd".repeat(32),
-          imageRepository: "ghcr.io/routstr/core",
-        }],
       },
     }, null, 2);
     writeFileSync(file, config);
