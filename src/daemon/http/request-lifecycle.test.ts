@@ -625,6 +625,26 @@ describe("one client carries identity and routing (D3)", () => {
     } finally { await closeUpstream(); }
   });
 
+  it("checks cold required readiness before sending a request to a claiming origin", async () => {
+    const assertReady = vi.fn(async () => { throw new ProviderPrewriteError("identity not ready"); });
+    const prime = vi.fn(async () => new Map());
+    const fetch = vi.fn(() => { throw new Error("must not dispatch without readiness"); });
+    const { call, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: (base) => ({ mode: "required", transport: {
+        ...stubTransport(new URL(base).origin, fetch), assertReady, prime,
+      } }),
+    });
+    try {
+      expect(assertReady).not.toHaveBeenCalled();
+      const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
+      expect(response.ok).toBe(false);
+      expect(assertReady).toHaveBeenCalled();
+      expect(prime).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(upstreamRequests).toEqual([]);
+    } finally { await closeUpstream(); }
+  });
+
   it("refuses a forced unpinned provider with 409 before any upstream fetch", async () => {
     const fetch = vi.fn(() => { throw new Error("no provider fetch expected"); });
     const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {

@@ -1,11 +1,8 @@
 /**
  * Daemon-side Enclava helpers that are not request handling.
  *
- * Priming loads the signed identity of every origin the transport already
- * covers into discovery state. It is the precondition `required` needs before
- * the first request; without it a freshly started daemon refuses a covered
- * origin until its own cold prime runs. It is discovery work, so a failure is
- * logged and the daemon keeps serving; it must never be fatal.
+ * The SDK loads missing identity evidence on demand before dispatch. Daemon
+ * refreshes revisit origins already tracked by the transport.
  */
 
 /** A logger with the two methods priming reports through. */
@@ -17,7 +14,7 @@ export interface PrimingLogger {
 /**
  * Report per-origin priming rejections; rethrow only if priming itself failed.
  * `force` is forwarded to the transport: an explicit operator refresh must
- * re-read cached evidence, while startup and scheduled passes reuse it.
+ * re-read cached evidence, while scheduled passes may reuse it.
  */
 export async function primeEnclavaProviders(
   prime: (force?: boolean) => Promise<Map<string, PromiseSettledResult<void>>>,
@@ -33,10 +30,7 @@ export async function primeEnclavaProviders(
 }
 
 /**
- * Run priming as part of a discovery phase (startup, scheduled refresh,
- * providers enable). A failure to prime is logged with the phase name and
- * swallowed: the daemon keeps listening and keeps routing under whatever
- * mode allows, rather than failing startup or a 21-minute pass.
+ * A failed background prime is logged without interrupting routing.
  */
 export async function primeEnclavaOrLog(
   prime: (() => Promise<void>) | undefined,

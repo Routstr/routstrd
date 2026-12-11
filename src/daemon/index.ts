@@ -179,13 +179,6 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     modelManager,
     discoveryAdapter,
   });
-  // Priming appraises nothing over a socket: it loads the signed identity each
-  // candidate origin must present at request time, without which `required`
-  // would refuse a request that arrives before the first refresh. The client is
-  // constructed after the wallet, which is after this point in startup; every
-  // caller runs after startup, so an unassigned client here would be a wiring
-  // bug, not a normal state, and is reported rather than hidden behind a silent
-  // return.
   let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
     ? (force = false) => {
@@ -611,7 +604,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       });
     // No priming here. The transport covers origins lazily, so at this point it
     // tracks none and a startup prime would iterate an empty map. The SDK
-    // primes an origin once on its first request; the scheduled pass below
+    // loads missing evidence on the first covered request; the scheduled pass
     // refreshes what has been contacted since.
   });
 }
