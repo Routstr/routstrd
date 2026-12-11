@@ -432,6 +432,48 @@ export async function createWalletAdapter(
         return { success: false, amount: 0, unit: "sat", message: errorMessage };
       }
     },
+    /**
+     * Read-only NUT-07 check used by the SDK's stuck top-up guard.
+     *
+     * The SDK clears a pending top-up only when the mint reports *every* proof
+     * in the stored token as SPENT, so an empty set is the fail-safe answer for
+     * anything we cannot check: it can never clear the guard, while reporting a
+     * proof spent that is not would discard recoverable value. Decode errors
+     * and missing wallet support therefore return an empty set; a mint or
+     * transport failure is propagated, which the SDK treats as "unknown".
+     */
+    async checkTokenProofsSpent(
+      mintUrl: string,
+      token: string,
+    ): Promise<ReadonlySet<string>> {
+      let metadata: ReturnType<typeof getTokenMetadata>;
+      try {
+        metadata = getTokenMetadata(token);
+      } catch (error) {
+        logger.warn("checkTokenProofsSpent: cannot decode token", error);
+        return new Set();
+      }
+
+      const targetMint = metadata.mint || mintUrl;
+      const secrets = metadata.incompleteProofs.flatMap((proof) =>
+        typeof proof.secret === "string" && proof.secret.length > 0
+          ? [proof.secret]
+          : [],
+      );
+      if (!targetMint || secrets.length === 0) return new Set();
+
+      const check = client.checkParkedProofsSpent;
+      if (typeof check !== "function") return new Set();
+
+      // checkProofsStates hashes every secret and never reads the keyset id, so
+      // metadata proofs — which are exactly the proofs without a resolvable id
+      // — can be checked as-is. A v4 short keyset id needs no extra resolution.
+      return check.call(
+        client,
+        targetMint,
+        secrets.map((secret) => ({ id: "", secret })),
+      );
+    },
   };
 
   // ── Auto-refill setup ────────────────────────────────────────
