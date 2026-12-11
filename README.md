@@ -96,8 +96,12 @@ bun i -g routstrd
 git clone https://github.com/routstr/routstrd.git
 cd routstrd
 bun install
+bun run build   # `bun link` installs dist/index.js, so it must exist first
 bun link
 ```
+
+`bun link` puts `routstrd` in `$BUN_INSTALL/bin` (by default `~/.bun/bin`), which
+must be on your `PATH`.
 
 ### Step 2: Setup & Fund
 
@@ -635,6 +639,10 @@ No action is needed on upgrade: files written before `autoModelPath` defaulted
 to `true` are migrated once (see `configVersion`), so the new default applies to
 existing installs too. Run `routstrd models auto-model-path off` to opt out; that
 choice is versioned and survives restarts and upgrades.
+
+`confidentialUpstream` (off by default) lets requests sent with the
+`x-routstr-verify: confidential` header run so the node never sees the prompt
+or response. See [docs/confidential-upstream.md](docs/confidential-upstream.md).
 
 `provider` pins every request to one node (same strict behavior as the
 `x-routstr-provider` header / `?provider=` query). Leave it `null` to let the
