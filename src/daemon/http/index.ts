@@ -57,6 +57,7 @@ import {
   sendRequestBodyTooLarge,
 } from "./request-body-limit";
 import { collapseDuplicatedV1, ensureV1Prefix } from "./request-path";
+import { forwardTeeMetadata } from "./tee-metadata";
 import {
   buildCooldownsOutput,
   type StoredCooldownEntry,
@@ -3022,6 +3023,18 @@ export function createDaemonRequestHandler(deps: {
         }
       } catch (error) { sendJson(res, 400, { error: toErrorMessage(error) }); }
       return;
+    }
+
+    if (req.method === "GET") {
+      const providerHeader = req.headers["x-routstr-provider"];
+      const metadata = await forwardTeeMetadata(
+        url, typeof providerHeader === "string" ? providerHeader : undefined, deps,
+      );
+      if (metadata) {
+        res.writeHead(metadata.status, Object.fromEntries(metadata.headers));
+        res.end(Buffer.from(await metadata.arrayBuffer()));
+        return;
+      }
     }
 
     if (
