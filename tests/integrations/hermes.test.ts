@@ -25,6 +25,13 @@ describe("mergeHermesConfig", () => {
     expect(merged.custom_providers).toBeUndefined();
   });
 
+  it("creates the providers: mapping when the key is present but empty", () => {
+    for (const existing of ["providers:\n", "providers: null\n", "providers: {}\n"]) {
+      const merged = parse(mergeHermesConfig(existing, ROUTSTR));
+      expect(merged.providers).toEqual({ [ROUTSTR_KEY]: ROUTSTR_ENTRY });
+    }
+  });
+
   it("derives the provider key the way Hermes' v12 migration does", () => {
     const merged = parse(
       mergeHermesConfig("other_setting: true\n", {
@@ -260,5 +267,49 @@ providers:
 
   it("rejects a providers: value that is not a mapping instead of replacing it", () => {
     expect(() => mergeHermesConfig("providers: oops\n", ROUTSTR)).toThrow();
+    expect(() => mergeHermesConfig("providers: []\n", ROUTSTR)).toThrow();
+  });
+
+  it("rejects a custom_providers: value that is not a list instead of ignoring it", () => {
+    expect(() =>
+      mergeHermesConfig("custom_providers:\n  name: Routstr (localhost:8008)\n", ROUTSTR),
+    ).toThrow();
+  });
+
+  it("normalizes legacy field names already sitting in a keyed entry", () => {
+    const existing = `providers:
+  routstr-localhost:8008:
+    name: Routstr (localhost:8008)
+    base_url: http://stale-host:9999/v1
+    api_key: old-key
+    api_mode: anthropic_messages
+    model: stale-model
+`;
+
+    const merged = parse(mergeHermesConfig(existing, ROUTSTR));
+
+    // A kept `base_url` / `model` would outrank `api` / `default_model`.
+    expect(merged.providers[ROUTSTR_KEY]).toEqual({
+      ...ROUTSTR_ENTRY,
+      transport: "anthropic_messages",
+    });
+  });
+
+  it("takes over the derived key when another entry already sits on it", () => {
+    const existing = `providers:
+  ${ROUTSTR_KEY}:
+    api: https://user-owned.example/v1
+    name: My Own Endpoint
+    api_key: user-secret
+    models:
+      some-model: {}
+`;
+
+    const merged = parse(mergeHermesConfig(existing, ROUTSTR));
+
+    expect(merged.providers[ROUTSTR_KEY]).toEqual({
+      ...ROUTSTR_ENTRY,
+      models: { "some-model": {} },
+    });
   });
 });

@@ -40,7 +40,9 @@ function routstrEntryName(node: unknown): string | undefined {
     : undefined;
 }
 
-/** Renames legacy `custom_providers:` fields to their `providers:` equivalents. */
+/** Renames legacy `custom_providers:` fields to their `providers:` equivalents.
+ *  Hermes ranks `base_url` above `api` and `model` above `default_model`, so a
+ *  stale legacy alias left in place would win over the values written here. */
 function legacyToKeyedFields(
   legacy: Record<string, unknown>,
 ): Record<string, unknown> {
@@ -51,6 +53,13 @@ function legacyToKeyedFields(
     ...(model !== undefined && { default_model: model }),
     ...(api_mode !== undefined && { transport: api_mode }),
   };
+}
+
+/** Collects the owner fields of an existing Routstr entry, in either shape, so
+ *  they can be folded into the single keyed entry and re-normalized. */
+function keyedEntryJSON(node: unknown): Record<string, unknown> {
+  if (!isMap(node)) return {};
+  return legacyToKeyedFields(node.toJSON() as Record<string, unknown>);
 }
 
 export function mergeHermesConfig(
@@ -74,9 +83,23 @@ export function mergeHermesConfig(
     default_model: routstr.defaultModel,
   };
 
+  // A `providers:`/`custom_providers:` value of the wrong shape is rejected
+  // rather than overwritten: `hermes doctor` reports it as an error, and
+  // replacing it would silently discard entries routstrd cannot read. An empty
+  // or `null` key is not a wrong shape — it is created below.
   let providersNode = document.get("providers");
   if (providersNode != null && !isMap(providersNode)) {
     throw new Error("Hermes config `providers:` is not a mapping");
+  }
+
+  const legacyNode = document.get("custom_providers");
+  if (legacyNode != null && !isSeq(legacyNode)) {
+    throw new Error("Hermes config `custom_providers:` is not a list");
+  }
+
+  if (!isMap(providersNode)) {
+    providersNode = document.createNode({});
+    document.set("providers", providersNode);
   }
 
   if (content.trim() === "") {
@@ -89,19 +112,17 @@ export function mergeHermesConfig(
   }
 
   // Every existing Routstr entry, in either shape, is folded into the one at
-  // `providerKey`. Fields routstrd does not own (e.g. `models:`) are kept.
+  // `providerKey`. Fields routstrd does not own (e.g. `models:`) are kept, and
+  // legacy field spellings are normalized on the way in so no stale `base_url`
+  // or `model` outranks the values written below.
   let carried: Record<string, unknown> = {};
   const replacedRefs = new Set<string>();
 
-  const legacyNode = document.get("custom_providers");
   if (isSeq(legacyNode)) {
     const kept = legacyNode.items.filter((item) => {
       const name = routstrEntryName(item);
       if (name === undefined) return true;
-      carried = {
-        ...carried,
-        ...legacyToKeyedFields((item as { toJSON(): Record<string, unknown> }).toJSON()),
-      };
+      carried = { ...carried, ...keyedEntryJSON(item) };
       replacedRefs.add(legacyProviderRef(name));
       return false;
     });
@@ -116,16 +137,14 @@ export function mergeHermesConfig(
       const key = String(isScalar(pair.key) ? pair.key.value : pair.key);
       const name = routstrEntryName(pair.value);
       if (key !== providerKey && name === undefined) continue;
-      if (isMap(pair.value)) {
-        carried = { ...carried, ...(pair.value.toJSON() as Record<string, unknown>) };
-      }
+      carried = { ...carried, ...keyedEntryJSON(pair.value) };
       if (name !== undefined) replacedRefs.add(legacyProviderRef(name));
       replacedRefs.add(`custom:${key.toLowerCase()}`);
+      // The derived key belongs to routstrd, so a non-Routstr entry parked
+      // there is replaced. Hermes' own migration would have picked a suffixed
+      // key instead, but a second Routstr entry is what we are removing.
       if (key !== providerKey) providersNode.delete(pair.key);
     }
-  } else {
-    providersNode = document.createNode({});
-    document.set("providers", providersNode);
   }
 
   const { api, name, api_key, default_model, ...preserved } = carried;
@@ -195,7 +214,10 @@ export async function installHermesIntegration(
       defaultModel,
     });
   } catch (error) {
-    console.error(`Failed to parse ${configPath} as YAML; leaving it unchanged:`, error);
+    console.error(
+      `Failed to update ${configPath}; leaving it unchanged:`,
+      error,
+    );
     throw error;
   }
 
