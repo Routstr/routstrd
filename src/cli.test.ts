@@ -995,8 +995,8 @@ describe("npubs register bootstrap token", () => {
 });
 
 describe("providers TEE commands", () => {
-  const pinned = "https://pinned.example";
-  const unpinned = "https://plain.example";
+  const claiming = "https://claiming.example";
+  const plain = "https://plain.example";
   const tee = { mode: "required" };
 
   test("tee shows the active mode", async () => {
@@ -1027,14 +1027,14 @@ describe("providers TEE commands", () => {
     const result = await runAgainstProxy(["providers", "list"], () => Response.json({ output: {
       tee, disabledCount: 0, totalCount: 2,
       providers: [
-        { index: 1, baseUrl: pinned, disabled: false, tee: true, teeEligible: true },
-        { index: 2, baseUrl: unpinned, disabled: false, tee: false, teeEligible: false },
+        { index: 1, baseUrl: claiming, disabled: false, tee: true, teeEligible: true },
+        { index: 2, baseUrl: plain, disabled: false, tee: false, teeEligible: false },
       ],
     } }));
     expect(result.exitCode).toBe(0);
     expect(result.stdout).toContain("TEE: required");
-    expect(result.stdout).toContain(`${pinned} [TEE claim]`);
-    expect(result.stdout).toContain(`${unpinned} [TEE-ineligible]`);
+    expect(result.stdout).toContain(`${claiming} [TEE claim]`);
+    expect(result.stdout).toContain(`${plain} [TEE-ineligible]`);
   });
 });
 

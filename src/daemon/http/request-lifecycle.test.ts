@@ -182,8 +182,8 @@ describe("inference ingress lifecycle", () => {
     const { call } = await fixture({
       ensureProvidersBootstrapped: async () => {},
       routeRequests: async ({ lifecycle }: RouteRequestOptions) => {
-        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://pinned.example/" });
-        throw new EnclavaNotEligibleError("required", "not-pinned", plain);
+        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://claiming.example/" });
+        throw new EnclavaNotEligibleError("required", "no-enclave-claim", plain);
       },
     });
     const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
@@ -193,7 +193,7 @@ describe("inference ingress lifecycle", () => {
       expect(body).toMatchObject({ error_type: "internal_not_eligible" });
       expect(body).not.toHaveProperty("baseUrl");
     } else {
-      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: plain });
+      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "no-enclave-claim", baseUrl: plain });
     }
   });
 
@@ -633,7 +633,7 @@ describe("one client carries identity and routing (D3)", () => {
     try {
       const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: node });
+      expect(await response.json()).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "no-enclave-claim", baseUrl: node });
       expect((await driver.getTrace(response.headers.get("x-routstr-sdk-request-id")!))?.attempts).toEqual([]);
       expect(upstreamRequests).toEqual([]);
       expect(fetch).not.toHaveBeenCalled();

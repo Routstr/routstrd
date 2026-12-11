@@ -1,11 +1,11 @@
 /**
  * Daemon-side Enclava helpers that are not request handling.
  *
- * Priming loads each pinned origin's signed identity into discovery state.
- * It is the precondition `required` needs before the first request; without
- * it a freshly started daemon refuses every request to a pinned origin until
- * an operator triggers a refresh by hand. It is discovery work, so a failure
- * is logged and the daemon keeps serving; it must never be fatal.
+ * Priming loads the signed identity of every origin the transport already
+ * covers into discovery state. It is the precondition `required` needs before
+ * the first request; without it a freshly started daemon refuses a covered
+ * origin until its own cold prime runs. It is discovery work, so a failure is
+ * logged and the daemon keeps serving; it must never be fatal.
  */
 
 /** A logger with the two methods priming reports through. */

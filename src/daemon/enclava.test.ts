@@ -58,7 +58,7 @@ describe("primeEnclavaOrLog", () => {
 });
 
 describe("the SDK primitive the daemon's priming relies on", () => {
-  test("client.primeEnclavaProviders() asks the transport to prime, which loads the pinned identity", async () => {
+  test("client.primeEnclavaProviders() asks the transport to prime, which loads the covered identity", async () => {
     // A fake transport records what the daemon's prime call reaches. The
     // real transport's prime loads the signed identity via the model manager
     // (readEnclavaIdentity would otherwise throw "prime Enclava discovery"
@@ -81,8 +81,8 @@ describe("the SDK primitive the daemon's priming relies on", () => {
 
   test("with a transport, the daemon's prime reaches transport.prime once per phase", async () => {
     // The SDK's transport.prime is what calls modelManager.primeEnclavaIdentity
-    // with the pinned coordinate (covered by the SDK's own tests). What the
-    // daemon must guarantee is that its two phases reach it; a recording
+    // for the origin (covered by the SDK's own tests). What the daemon must
+    // guarantee is that its two phases reach it; a recording
     // transport stands in for the real one, which needs loaded WASM trust.
     const COORDINATE = `38421:${"ab".repeat(32)}:3`;
     const ORIGIN = "https://p.example";

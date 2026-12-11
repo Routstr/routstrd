@@ -925,7 +925,7 @@ describe("wallet errors", () => {
 });
 
 describe("GET /providers?refresh=true", () => {
-  it("primes pinned identities with force; a plain read does neither", async () => {
+  it("primes covered identities with force; a plain read does neither", async () => {
     const primed: (boolean | undefined)[] = [];
     let refreshed = 0;
     const { handler } = makeDeps({

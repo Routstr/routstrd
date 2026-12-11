@@ -2335,8 +2335,8 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
-        // A newly enabled pinned origin must have its signed identity loaded
-        // before it can be selected; prime without touching a socket.
+        // A newly enabled origin must have its signed identity loaded before
+        // it can be selected; prime without touching a socket.
         if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
 
         // Recompute the review verdict so a label-based enable takes effect
