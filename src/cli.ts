@@ -38,7 +38,7 @@ import {
   formatProviderList,
   type ProviderListOutput,
 } from "./utils/provider-reachability";
-import { TEE_MODES, type TeeSurface } from "./daemon/enclava";
+import { TEE_MODES, type TeeMode } from "./daemon/enclava";
 import { waitForDaemonToExit } from "./utils/daemon-stop";
 import {
   listClientsAction,
@@ -2331,7 +2331,7 @@ providersCmd
 providersCmd
   .command("tee [mode]")
   .description("Show or set routing policy (off, auto, required; tee-only means required)")
-  .option("--force", "Re-read cached evidence instead of reusing it")
+  .option("--force", "Accepted for compatibility; does not refresh evidence")
   .action(async (arg: string | undefined, { force }: { force?: boolean }) => {
     // Do not auto-start: startup may contact discovery relays. This command
     // only examines or updates policy on an already-running daemon.
@@ -2339,16 +2339,13 @@ providersCmd
       if (force) throw new Error("--force requires a mode.");
       const result = await callDaemon("/providers/tee");
       if (result.error) throw new Error(result.error);
-      const output = result.output as TeeSurface;
+      const output = result.output as { mode: TeeMode };
       console.log(`TEE: ${output.mode}`);
       if (output.mode === "off") {
         // Nothing is appraised under `off`: saying otherwise would promise
         // verification the daemon is not performing.
         console.log("Attestation is off; no provider is appraised for enclave proofs.");
-        return;
       }
-      console.log(`${output.eligible.length} discovered origin(s); each is appraised per request ` +
-        "against a Routstr-signed image release.");
       return;
     }
 

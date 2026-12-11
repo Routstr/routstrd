@@ -221,8 +221,7 @@ routstrd cooldowns --reset
 
 ### Enclava TEE routing
 
-Use `routstrd providers tee` to see the running daemon's mode and how many
-discovered origins attestation applies to. `routstrd providers list` marks the
+Use `routstrd providers tee` to see the running daemon's mode. `routstrd providers list` marks the
 rows that advertise an enclave separately from review and reachability status.
 
 **There is nothing to pin.** A node's identity is in the `38421` listing it signs;

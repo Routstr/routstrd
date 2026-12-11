@@ -1,10 +1,8 @@
 import { readSessionIdentity } from "./session-identity";
 import {
   switchTeeMode,
-  teeSurface,
   TEE_MODES,
   type TeeMode,
-  type TeeSurface,
 } from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
@@ -88,7 +86,7 @@ type WalletStatusOutput = {
   balances?: Record<string, number>;
   mode: ClientMode;
   /** Enclava routing policy. Additive: existing keys are unchanged. */
-  tee: TeeSurface;
+  tee: { mode: TeeMode };
   error?: string;
 };
 
@@ -492,19 +490,16 @@ function buildProviderRows(deps: DaemonDeps): ProviderRow[] {
   });
 
   const mode = currentTeeMode(deps);
+  // The SDK scans the stored listings to build this set. Snapshot it once per list.
+  const claims: ReadonlySet<string> | undefined = deps.modelManager?.enclavaClaimedOrigins?.();
   const rows = baseUrlsList.map((baseUrl, discoveryIndex) => {
     const verdict = reachability[discoveryIndex];
-    // `tee` is a fact about the node, not about the mode: it asks whether this
-    // origin publishes an enclave claim, which is what the SDK's coverage
-    // decision uses. Anything else would label plain providers as TEE nodes the
-    // moment a mode was set.
-    const tee = currentTeeClaim(deps, baseUrl);
+    const origin = safeOrigin(baseUrl);
+    const tee = origin !== undefined && claims?.has(origin) === true;
     return {
       baseUrl,
       tee,
-      // Under `off` no provider is graded as a TEE node at all, so none can be
-      // TEE-ineligible; in `auto`/`required` only a non-claiming provider is.
-      teeEligible: mode === "off" ? true : tee,
+      teeEligible: mode !== "required" || tee,
       disabled: inSet(disabledProviders, baseUrl),
       manuallyDisabled: inSet(manuallyDisabled, baseUrl),
       manuallyEnabled: inSet(manuallyEnabled, baseUrl),
@@ -544,29 +539,6 @@ function providerIndexRange(rows: ProviderRow[]): string {
 
 function currentTeeMode(deps: DaemonDeps): TeeMode {
   return deps.refundClient?.getEnclavaMode?.() ?? "off";
-}
-
-/**
- * The `tee` block /status and /providers share. There is no pinned set: the
- * origins are whatever discovery knows, and each request appraises its own
- * socket before it can be paid for.
- */
-function currentTeeSurface(deps: DaemonDeps): TeeSurface {
-  const origins: readonly string[] = deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? [];
-  return teeSurface(currentTeeMode(deps), origins.map(safeOrigin).filter((o): o is string => !!o));
-}
-
-/**
- * Whether one provider advertises an enclave at all. This is the SDK's own
- * coverage question (`isEnclavaPinned` answers from discovered claims, not from
- * a config list), so a plain provider is never reported as a TEE node.
- */
-function currentTeeClaim(deps: DaemonDeps, baseUrl: string): boolean {
-  try {
-    return deps.refundClient?.isEnclavaPinned?.(baseUrl) === true;
-  } catch {
-    return false;
-  }
 }
 
 function safeOrigin(baseUrl: string): string | undefined {
@@ -616,7 +588,7 @@ async function buildStatusOutput(
   deps: DaemonDeps,
 ): Promise<WalletStatusOutput> {
   const mode = getCurrentMode(deps);
-  const tee = currentTeeSurface(deps);
+  const tee = { mode: currentTeeMode(deps) };
 
   try {
     const walletState = await deps.walletClient.getStatus();
@@ -2217,7 +2189,7 @@ export function createDaemonRequestHandler(deps: {
     }
 
     if (req.method === "GET" && url.pathname === "/providers/tee") {
-      const tee = currentTeeSurface(deps);
+      const tee = { mode: currentTeeMode(deps) };
       sendJson(res, 200, { output: tee });
       return;
     }
@@ -2765,7 +2737,7 @@ export function createDaemonRequestHandler(deps: {
               // Nodes the filter dropped; zero when `all=true`.
               hiddenCount: rows.length - providers.length,
               includeUnreachable,
-              tee: currentTeeSurface(deps),
+              tee: { mode: currentTeeMode(deps) },
             },
           }),
         );

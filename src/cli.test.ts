@@ -997,15 +997,14 @@ describe("npubs register bootstrap token", () => {
 describe("providers TEE commands", () => {
   const pinned = "https://pinned.example";
   const unpinned = "https://plain.example";
-  const tee = { mode: "required", eligible: [pinned, unpinned] };
+  const tee = { mode: "required" };
 
-  test("tee shows the mode and how many origins are appraised per request", async () => {
+  test("tee shows the active mode", async () => {
     const result = await runAgainstProxy(["providers", "tee"], () => Response.json({ output: tee }));
     expect(result.exitCode).toBe(0);
     expect(result.requests.map(({ method, path }) => [method, path])).toEqual([["GET", "/providers/tee"]]);
     expect(result.stdout).toContain("TEE: required");
-    expect(result.stdout).toContain("2 discovered origin(s)");
-    expect(result.stdout).toContain("appraised per request");
+    expect(result.stdout).not.toContain("appraised per request");
   });
 
   test("tee-only aliases required and forwards force; a daemon warning is printed", async () => {
@@ -1029,13 +1028,13 @@ describe("providers TEE commands", () => {
       tee, disabledCount: 0, totalCount: 2,
       providers: [
         { index: 1, baseUrl: pinned, disabled: false, tee: true, teeEligible: true },
-        { index: 2, baseUrl: unpinned, disabled: false, tee: true, teeEligible: true },
+        { index: 2, baseUrl: unpinned, disabled: false, tee: false, teeEligible: false },
       ],
     } }));
     expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("TEE: required (2 origin(s) appraised per request)");
-    expect(result.stdout).toContain(`${pinned} [TEE]`);
-    expect(result.stdout).toContain(`${unpinned} [TEE]`);
+    expect(result.stdout).toContain("TEE: required");
+    expect(result.stdout).toContain(`${pinned} [TEE claim]`);
+    expect(result.stdout).toContain(`${unpinned} [TEE-ineligible]`);
   });
 });
 

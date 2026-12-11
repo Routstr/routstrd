@@ -1,4 +1,4 @@
-import type { TeeSurface } from "../daemon/enclava";
+import type { TeeMode } from "../daemon/enclava";
 
 /**
  * Reachability of the nodes discovered over Nostr, for the display layer.
@@ -218,7 +218,7 @@ export interface ProviderListOutput {
   unreachableCount?: number;
   hiddenCount?: number;
   includeUnreachable?: boolean;
-  tee?: TeeSurface;
+  tee?: { mode: TeeMode };
 }
 
 /**
@@ -266,7 +266,7 @@ export function formatProviderList(
     ...(output.tee
       ? [output.tee.mode === "off"
           ? "TEE: off (no provider is appraised for enclave proofs)"
-          : `TEE: ${output.tee.mode} (${output.tee.eligible.length} origin(s) appraised per request)`]
+          : `TEE: ${output.tee.mode}`]
       : []),
     reachableCount === undefined
       ? `Providers (${totalCount} total, ${output.disabledCount} disabled):`
@@ -275,7 +275,7 @@ export function formatProviderList(
   ];
   for (const row of rows) {
     const index = String(row.index).padStart(indexWidth);
-    const tee = `${row.tee ? " [TEE]" : ""}${row.teeEligible === false ? " [TEE-ineligible]" : ""}`;
+    const tee = `${row.tee ? " [TEE claim]" : ""}${row.teeEligible === false ? " [TEE-ineligible]" : ""}`;
     lines.push(`  [${index}] ${row.status.padEnd(statusWidth)}  ${row.baseUrl}${tee}`);
   }
 

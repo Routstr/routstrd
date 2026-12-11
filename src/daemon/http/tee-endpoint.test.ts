@@ -49,16 +49,13 @@ function makeRes() {
 }
 
 /** A client stub that records the mode it is told to hold. */
-function clientStub(initial: TeeMode = "off", claims: string[] = ["https://a.example"]) {
+function clientStub(initial: TeeMode = "off") {
   let mode = initial;
   return {
     getEnclavaMode: () => mode,
     setEnclavaMode: (next: typeof mode) => {
       mode = next;
     },
-    // Coverage comes from discovery claims, never from a config list: `b` does
-    // not advertise an enclave, so it must not be reported as a TEE node.
-    isEnclavaPinned: (baseUrl: string) => claims.includes(new URL(baseUrl).origin),
     primeEnclavaProviders: mock(async () => { throw new Error("the switch must not prime"); }),
   };
 }
@@ -72,6 +69,7 @@ interface Harness {
 
 function harness(options: {
   client: ReturnType<typeof clientStub>;
+  claims?: () => ReadonlySet<string>;
   manuallyDisabled?: string[];
   persist?: (mode: TeeMode) => void;
 }): Harness {
@@ -100,6 +98,7 @@ function harness(options: {
     discoveryAdapter,
     walletAdapter: { getBalances: network },
     modelManager: {
+      enclavaClaimedOrigins: options.claims ?? (() => new Set(["https://a.example"])),
       getBaseUrls: () => ["https://a.example/", "https://b.example/"],
       readEnclavaIdentity: () => { throw new Error("an admin switch must not read evidence"); },
       primeEnclavaIdentity: network,
@@ -196,7 +195,7 @@ it("GET /providers/tee reports the policy and never primes", async () => {
   const { handle, network } = harness({ client });
   const res = await handle("GET", "/providers/tee");
   expect(res.status).toBe(200);
-  expect(res.json().output).toEqual({ mode: "required", eligible: ["https://a.example", "https://b.example"] });
+  expect(res.json().output).toEqual({ mode: "required" });
   expect(network).not.toHaveBeenCalled();
   expect(client.primeEnclavaProviders).not.toHaveBeenCalled();
 });
@@ -212,58 +211,31 @@ describe("the tee surface is additive", () => {
     expect(output.daemon).toBe("running");
     expect(output).toHaveProperty("wallet");
     expect(output).toHaveProperty("mode");
-    expect(output.tee).toEqual({ mode: "required", eligible: ["https://a.example", "https://b.example"] });
+    expect(output.tee).toEqual({ mode: "required" });
   });
 
-  it("/providers keeps its shape and adds a top-level tee block", async () => {
-    const client = clientStub("required");
-    const { handle } = harness({ client });
+  it.each(["off", "auto", "required"] as const)("reports claims separately from eligibility in %s", async (mode) => {
+    const claims = mock(() => new Set(["https://a.example"]));
+    const { handle } = harness({ client: clientStub(mode), claims });
     const res = await handle("GET", "/providers?all=1");
     expect(res.status).toBe(200);
     const output = res.json().output;
-    expect(Array.isArray(output.providers)).toBe(true);
+    expect(output.tee).toEqual({ mode });
     for (const key of ["disabledCount", "totalCount", "reachableCount", "unreachableCount", "hiddenCount", "includeUnreachable"]) {
       expect(output).toHaveProperty(key);
     }
-    expect(output.tee.mode).toBe("required");
-    expect(output.tee.eligible).toEqual(["https://a.example", "https://b.example"]);
-    // `tee` is a fact about the node: only the claiming origin is a TEE node.
     expect(output.providers).toMatchObject([
       { baseUrl: "https://a.example/", tee: true, teeEligible: true },
-      { baseUrl: "https://b.example/", tee: false, teeEligible: false },
+      { baseUrl: "https://b.example/", tee: false, teeEligible: mode !== "required" },
     ]);
-  });
-
-  it("off never marks a provider TEE-ineligible", async () => {
-    // Under `off` nothing is graded for attestation. Reporting
-    // `teeEligible: false` would claim a restriction the daemon is not applying.
-    const client = clientStub("off", []);
-    const { handle } = harness({ client });
-    const output = (await handle("GET", "/providers?all=1")).json().output;
-    expect(output.providers.length).toBeGreaterThan(0);
-    for (const row of output.providers) {
-      expect(row.tee).toBe(false);
-      expect(row.teeEligible).toBe(true);
-    }
-  });
-
-  it("off reports no eligible origins and no provider as a TEE node", async () => {
-    const client = clientStub("off");
-    const { handle } = harness({ client });
-    const res = await handle("GET", "/providers?all=1");
-    const output = res.json().output;
-    expect(output.tee).toEqual({ mode: "off", eligible: [] });
-    // Under `off` nothing is graded for attestation, so nothing is ineligible.
-    for (const row of output.providers) {
-      expect(row.teeEligible).toBe(true);
-    }
+    expect(claims).toHaveBeenCalledTimes(1);
   });
 });
 
 
 async function withRestartDaemon(run: (ctx: {
   dir: string; file: string; url: string;
-  start: () => Promise<{ mode: string; pinned: string[] }>;
+  start: () => Promise<{ mode: string }>;
 }) => Promise<void>) {
   const dir = await mkdtemp(join(tmpdir(), "routstrd-tee-restart-"));
   const file = join(dir, "config.json");
@@ -278,7 +250,7 @@ async function withRestartDaemon(run: (ctx: {
     for (let i = 0; i < 100; i++) {
       if (proc.exitCode !== null) throw new Error(await new Response(proc.stderr).text());
       const res = await fetch(url, { signal: AbortSignal.timeout(250) }).catch(() => undefined);
-      if (res?.ok) return (await res.json() as { output: { mode: string; pinned: string[] } }).output;
+      if (res?.ok) return (await res.json() as { output: { mode: string } }).output;
       await Bun.sleep(20);
     }
     throw new Error("daemon did not start");

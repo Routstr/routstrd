@@ -51,29 +51,6 @@ export async function primeEnclavaOrLog(
   }
 }
 
-/**
- * `tee: { mode, eligible }` for /status and /providers.
- *
- * There is no pinned set to report: an origin is eligible when the mode admits
- * it, and under `required` each of those still has to pass its own appraisal
- * before a request is written. Naming a subset here would restate a
- * configuration the daemon no longer has.
- */
-export interface TeeSurface {
-  mode: TeeMode;
-  /** Origins discovery knows about, i.e. the candidates this mode admits. */
-  eligible: string[];
-}
-
-/**
- * Report the origins a mode admits. `off` admits none for attestation: no
- * origin is graded as a TEE node until the operator asks for one.
- */
-export function teeSurface(mode: TeeMode, allOrigins: readonly string[]): TeeSurface {
-  const unique = [...new Set(allOrigins)];
-  return { mode, eligible: mode === "off" ? [] : unique };
-}
-
 export type TeeMode = "off" | "auto" | "required";
 export const TEE_MODES: readonly TeeMode[] = ["off", "auto", "required"];
 

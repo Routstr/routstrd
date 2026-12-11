@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { switchTeeMode, teeSurface, type TeeSwitchDeps } from "./enclava";
+import { switchTeeMode, type TeeSwitchDeps } from "./enclava";
 
 /**
  * The mode switch is the one place a settings change could leave the daemon
@@ -86,18 +86,5 @@ describe("switchTeeMode", () => {
     expect(outcome.status).toBe(500);
     expect(outcome.payload.error_type).toBe("tee_persist_failed");
     expect(state.mode).toBe("off");
-  });
-});
-
-describe("teeSurface", () => {
-  test("reports the mode and the deduplicated discovered origins", () => {
-    const all = ["https://a.example", "https://b.example", "https://a.example"];
-    expect(teeSurface("required", all)).toEqual({ mode: "required", eligible: ["https://a.example", "https://b.example"] });
-    expect(teeSurface("auto", all)).toEqual({ mode: "auto", eligible: ["https://a.example", "https://b.example"] });
-    expect(teeSurface("required", [])).toEqual({ mode: "required", eligible: [] });
-  });
-
-  test("off reports no eligible origins: nothing is appraised for attestation", () => {
-    expect(teeSurface("off", ["https://a.example"])).toEqual({ mode: "off", eligible: [] });
   });
 });
