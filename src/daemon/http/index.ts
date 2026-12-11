@@ -2335,8 +2335,10 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
-        // A newly enabled origin must have its signed identity loaded before
-        // it can be selected; prime without touching a socket.
+        // Refresh the identity evidence already tracked for the affected
+        // origins, so a node enabled after a withdrawal is re-read before it
+        // can be selected. An origin never contacted has no entry yet; its
+        // first request primes it. No socket is touched either way.
         if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
 
         // Recompute the review verdict so a label-based enable takes effect

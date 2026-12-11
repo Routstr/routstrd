@@ -408,8 +408,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     } catch (error) {
       logger.error("Scheduled model refresh failed:", error);
     }
-    // Pinned identities are discovery state: reload them with the models so
-    // request-time checks never consult a stale listing.
+    // Identity evidence is discovery state: reload it for the origins this
+    // client has contacted, so request-time checks never consult a stale
+    // listing or one that has since been superseded.
     await primeEnclavaOrLog("scheduled refresh");
   };
 
@@ -607,12 +608,11 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
         startModelRefreshJob();
         startRefundJob();
         updateCheckJob.start();
-      })
-      // Priming needs only the completed bootstrap, not the refresh: run it
-      // on either outcome. A failed refresh is exactly when identity evidence
-      // is most likely stale, and `required` would otherwise refuse every
-      // request to a pinned origin until the next scheduled pass. Never throws.
-      .finally(() => primeEnclavaOrLog("startup"));
+      });
+    // No priming here. The transport covers origins lazily, so at this point it
+    // tracks none and a startup prime would iterate an empty map. The SDK
+    // primes an origin once on its first request; the scheduled pass below
+    // refreshes what has been contacted since.
   });
 }
 
