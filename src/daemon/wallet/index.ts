@@ -468,6 +468,8 @@ export async function createWalletAdapter(
       // checkProofsStates hashes every secret and never reads the keyset id, so
       // metadata proofs — which are exactly the proofs without a resolvable id
       // — can be checked as-is. A v4 short keyset id needs no extra resolution.
+      // The SDK builds its expected-set from the same incompleteProofs list, so
+      // a partial answer can never be mistaken for a complete one there.
       return check.call(
         client,
         targetMint,
