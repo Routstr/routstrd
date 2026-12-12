@@ -182,8 +182,8 @@ describe("inference ingress lifecycle", () => {
     const { call } = await fixture({
       ensureProvidersBootstrapped: async () => {},
       routeRequests: async ({ lifecycle }: RouteRequestOptions) => {
-        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://pinned.example/" });
-        throw new EnclavaNotEligibleError("required", "not-pinned", plain);
+        if (attemptStarted) await lifecycle!.beginAttempt({ baseUrl: "https://claiming.example/" });
+        throw new EnclavaNotEligibleError("required", "no-enclave-claim", plain);
       },
     });
     const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
@@ -193,7 +193,7 @@ describe("inference ingress lifecycle", () => {
       expect(body).toMatchObject({ error_type: "internal_not_eligible" });
       expect(body).not.toHaveProperty("baseUrl");
     } else {
-      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: plain });
+      expect(body).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "no-enclave-claim", baseUrl: plain });
     }
   });
 
@@ -625,6 +625,26 @@ describe("one client carries identity and routing (D3)", () => {
     } finally { await closeUpstream(); }
   });
 
+  it("checks cold required readiness before sending a request to a claiming origin", async () => {
+    const assertReady = vi.fn(async () => { throw new ProviderPrewriteError("identity not ready"); });
+    const prime = vi.fn(async () => new Map());
+    const fetch = vi.fn(() => { throw new Error("must not dispatch without readiness"); });
+    const { call, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: (base) => ({ mode: "required", transport: {
+        ...stubTransport(new URL(base).origin, fetch), assertReady, prime,
+      } }),
+    });
+    try {
+      expect(assertReady).not.toHaveBeenCalled();
+      const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
+      expect(response.ok).toBe(false);
+      expect(assertReady).toHaveBeenCalled();
+      expect(prime).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(upstreamRequests).toEqual([]);
+    } finally { await closeUpstream(); }
+  });
+
   it("refuses a forced unpinned provider with 409 before any upstream fetch", async () => {
     const fetch = vi.fn(() => { throw new Error("no provider fetch expected"); });
     const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
@@ -633,7 +653,7 @@ describe("one client carries identity and routing (D3)", () => {
     try {
       const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
       expect(response.status).toBe(409);
-      expect(await response.json()).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "not-pinned", baseUrl: node });
+      expect(await response.json()).toMatchObject({ error_type: "tee_not_eligible", mode: "required", reason: "no-enclave-claim", baseUrl: node });
       expect((await driver.getTrace(response.headers.get("x-routstr-sdk-request-id")!))?.attempts).toEqual([]);
       expect(upstreamRequests).toEqual([]);
       expect(fetch).not.toHaveBeenCalled();

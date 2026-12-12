@@ -227,7 +227,7 @@ function makeDeps(overrides: {
   providers?: ReviewFixture[];
   reviews?: ReviewEntry[];
   state?: Record<string, unknown>;
-  tee?: { mode: "required"; pin: string };
+  tee?: { mode: "required" };
   reachability?: {
     lastModelsUpdate: Record<string, number>;
     modelsFromAllProviders: Record<string, unknown[]>;
@@ -261,7 +261,8 @@ function makeDeps(overrides: {
     ...(overrides.primeEnclavaProviders ? { primeEnclavaProviders: overrides.primeEnclavaProviders } : {}),
     ...(overrides.tee ? {
       refundClient: { getEnclavaMode: () => overrides.tee!.mode },
-      enclavaPins: [{ origin: new URL(overrides.tee.pin).origin }],
+      hasEnclavaTransport: true,
+      enclavaOrigins: () => baseUrlsList,
     } : {}),
   } as any);
   return { handler, store, adapter, modelManager };
@@ -635,14 +636,18 @@ describe("POST /providers/enable (review labels)", () => {
     ],
   };
 
-  it("reports an enabled unpinned provider as TEE-ineligible in required mode", async () => {
-    const { handler } = makeDeps({ tee: { mode: "required", pin: PROVIDER_A } });
+  it("enabling a provider never claims TEE eligibility; that is decided per request", async () => {
+    // Nothing is pinned, so being enabled is the whole story here. Whether the
+    // node may serve under `required` is answered by appraising its socket.
+    const { handler } = makeDeps({ tee: { mode: "required" } });
     const res = await call(handler, "POST", "/providers/enable", { indices: [2] });
     const out = res.json().output;
     expect(out.enabled).toEqual([PROVIDER_B]);
-    expect(out.enabledButIneligible).toEqual([PROVIDER_B]);
-    expect(out.message).toContain("enabled but not eligible");
-    expect(out.message).not.toContain("currently enabled");
+    // The enable path reports enablement only. TEE eligibility is a property of
+    // the node's own claim, so there is no "enabled but ineligible" set to
+    // report and the field no longer exists.
+    expect("enabledButIneligible" in out).toBe(false);
+    expect(out.message).toContain("currently enabled");
   });
 
   it("opts the label into the policy and enables matching providers", async () => {
@@ -920,7 +925,7 @@ describe("wallet errors", () => {
 });
 
 describe("GET /providers?refresh=true", () => {
-  it("primes pinned identities with force; a plain read does neither", async () => {
+  it("primes covered identities with force; a plain read does neither", async () => {
     const primed: (boolean | undefined)[] = [];
     let refreshed = 0;
     const { handler } = makeDeps({

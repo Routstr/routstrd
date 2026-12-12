@@ -38,8 +38,7 @@ import {
   formatProviderList,
   type ProviderListOutput,
 } from "./utils/provider-reachability";
-import { TEE_MODES, type TeeSurface } from "./daemon/enclava";
-import type { EnclavaPinIdentityCheck } from "@routstr/sdk/bun";
+import { TEE_MODES, type TeeMode } from "./daemon/enclava";
 import { waitForDaemonToExit } from "./utils/daemon-stop";
 import {
   listClientsAction,
@@ -2331,8 +2330,8 @@ providersCmd
 
 providersCmd
   .command("tee [mode]")
-  .description("Show or set routing policy (off, auto, required, exclude; tee-only means required)")
-  .option("--force", "Switch to required even if local pin identity checks fail")
+  .description("Show or set routing policy (off, auto, required; tee-only means required)")
+  .option("--force", "Accepted for compatibility; does not refresh evidence")
   .action(async (arg: string | undefined, { force }: { force?: boolean }) => {
     // Do not auto-start: startup may contact discovery relays. This command
     // only examines or updates policy on an already-running daemon.
@@ -2340,20 +2339,18 @@ providersCmd
       if (force) throw new Error("--force requires a mode.");
       const result = await callDaemon("/providers/tee");
       if (result.error) throw new Error(result.error);
-      const output = result.output as TeeSurface & { identities: EnclavaPinIdentityCheck[] };
-      console.log(`TEE: ${output.mode} (${output.pinned.length} pinned)`);
-      console.log(`TEE-eligible origins: ${output.eligible.length}`);
-      console.log(output.pinned.length ? "Approved origins (stored identity evidence only):" : "No pins configured.");
-      for (const identity of output.identities) {
-        console.log(identity.ok
-          ? `  - ${identity.origin}: verified (listing ${identity.listingId})`
-          : `  - ${identity.origin}: ${identity.code} — ${identity.reason}`);
+      const output = result.output as { mode: TeeMode };
+      console.log(`TEE: ${output.mode}`);
+      if (output.mode === "off") {
+        // Nothing is appraised under `off`: saying otherwise would promise
+        // verification the daemon is not performing.
+        console.log("Attestation is off; no provider is appraised for enclave proofs.");
       }
       return;
     }
 
     const mode = TEE_MODES.find((mode) => mode === (arg === "tee-only" ? "required" : arg));
-    if (!mode) throw new Error("TEE mode must be one of off, auto, required, exclude (or tee-only).");
+    if (!mode) throw new Error("TEE mode must be one of off, auto, required (or tee-only).");
     const result = await callDaemon("/providers/tee", { method: "POST", body: { mode, force: force === true } });
     if (result.error) throw new Error(result.error);
     const output = result.output as { mode: string; warning?: string };

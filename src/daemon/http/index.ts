@@ -1,14 +1,8 @@
 import { readSessionIdentity } from "./session-identity";
 import {
-  EnclavaTrustChangedError,
-  sameEnclavaTrust,
   switchTeeMode,
-  teeSurface,
-  isTeeEligible,
   TEE_MODES,
-  type EnclavaLoadedTrust,
   type TeeMode,
-  type TeeSurface,
 } from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
@@ -17,8 +11,6 @@ import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
 import { StringDecoder } from "node:string_decoder";
 import {
-  checkEnclavaPinListing,
-  type EnclavaProviderPin,
   routeRequests,
   beginRequestLifecycle,
   shouldTrackRequestLifecycle,
@@ -34,7 +26,7 @@ import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
 import { logger } from "../../utils/logger";
 import { VERSION } from "../../version";
-import { MissingEnclavaPinsError, type ClientMode } from "../../utils/config";
+import { type ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
 import { ConfigUnreadableError, loadDaemonConfig, loadDaemonConfigSync, saveDaemonConfig } from "../config-store";
 import {
@@ -94,7 +86,7 @@ type WalletStatusOutput = {
   balances?: Record<string, number>;
   mode: ClientMode;
   /** Enclava routing policy. Additive: existing keys are unchanged. */
-  tee: TeeSurface;
+  tee: { mode: TeeMode };
   error?: string;
 };
 
@@ -156,12 +148,10 @@ type DaemonDeps = {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
-  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  /** Re-prime the candidate origins' signed identities. Always present. */
   primeEnclavaProviders?: (force?: boolean) => Promise<void>;
-  /** Loaded trust pins; absent when no pins are configured. */
-  enclavaPins?: readonly EnclavaProviderPin[];
-  /** The identity-only trust spec this process loaded at startup. */
-  enclavaTrustSpec?: EnclavaLoadedTrust;
+  /** Whether the Enclava transport exists. Always true in a real daemon. */
+  hasEnclavaTransport?: boolean;
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -500,14 +490,16 @@ function buildProviderRows(deps: DaemonDeps): ProviderRow[] {
   });
 
   const mode = currentTeeMode(deps);
-  const pinned = pinnedTeeOrigins(deps);
+  // The SDK scans the stored listings to build this set. Snapshot it once per list.
+  const claims: ReadonlySet<string> | undefined = deps.modelManager?.enclavaClaimedOrigins?.();
   const rows = baseUrlsList.map((baseUrl, discoveryIndex) => {
-    const tee = pinned.includes(safeOrigin(baseUrl) ?? "");
     const verdict = reachability[discoveryIndex];
+    const origin = safeOrigin(baseUrl);
+    const tee = origin !== undefined && claims?.has(origin) === true;
     return {
       baseUrl,
       tee,
-      teeEligible: isTeeEligible(mode, tee),
+      teeEligible: mode !== "required" || tee,
       disabled: inSet(disabledProviders, baseUrl),
       manuallyDisabled: inSet(manuallyDisabled, baseUrl),
       manuallyEnabled: inSet(manuallyEnabled, baseUrl),
@@ -549,17 +541,6 @@ function currentTeeMode(deps: DaemonDeps): TeeMode {
   return deps.refundClient?.getEnclavaMode?.() ?? "off";
 }
 
-function pinnedTeeOrigins(deps: DaemonDeps): string[] {
-  return (deps.enclavaPins ?? []).map((pin) => pin.origin);
-}
-
-/** The `tee` block /status and /providers share. */
-function currentTeeSurface(deps: DaemonDeps): TeeSurface {
-  const origins: readonly string[] = deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? [];
-  return teeSurface(currentTeeMode(deps), pinnedTeeOrigins(deps),
-    origins.map(safeOrigin).filter((o): o is string => !!o));
-}
-
 function safeOrigin(baseUrl: string): string | undefined {
   try {
     return new URL(baseUrl).origin;
@@ -572,50 +553,31 @@ function safeOrigin(baseUrl: string): string | undefined {
 function runTeeSwitch(deps: DaemonDeps, mode: TeeMode, force: boolean) {
   let persist = deps.persistTeeMode;
   if (!persist) {
-    // Use the current file, not startup trust, for the config we will write.
-    // The read, switch and atomic save are synchronous within one transition.
+    // The mode is the only trust-adjacent value left in the file, so a
+    // transition needs no comparison against startup trust: there is no pin
+    // list or origin set that a reload could contradict.
     try {
       const config = loadDaemonConfigSync();
-      if (mode === "required") {
-        const diskTrust = {
-          pins: config.enclava?.pins ?? [],
-          ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
-        };
-        if (!diskTrust.pins.length) {
-          throw new MissingEnclavaPinsError("required mode needs pins in config.json");
-        }
-        // The transport, pins and verifier were built at startup. A file that
-        // now names a different pin or verifier would be persisted as
-        // `required` while this process keeps serving the old trust, and the
-        // next start may refuse it. Compare before changing anything.
-        if (!sameEnclavaTrust(deps.enclavaTrustSpec, diskTrust)) {
-          throw new EnclavaTrustChangedError();
-        }
-      }
       persist = (next) => saveDaemonConfig({ ...config, enclava: { ...config.enclava, mode: next } });
     } catch (error) {
       const cause = error instanceof ConfigUnreadableError ? error.cause : error;
-      if (mode === "required" && cause instanceof MissingEnclavaPinsError) {
-        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_trust", mode } };
-      }
-      if (mode === "required" && cause instanceof EnclavaTrustChangedError) {
-        return { status: 409, payload: { error: cause.message, error_type: "tee_requires_restart", mode } };
-      }
-      return { status: 500, payload: { error: toErrorMessage(error), error_type: "tee_persist_failed", mode: deps.refundClient.getEnclavaMode() } };
+      return {
+        status: 500,
+        payload: {
+          error: cause instanceof Error ? cause.message : toErrorMessage(error),
+          error_type: "tee_persist_failed",
+          mode: deps.refundClient.getEnclavaMode(),
+        },
+      };
     }
   }
   return switchTeeMode({
     mode,
     force,
-    pins: deps.enclavaPins ?? [],
-    hasTransport: !!deps.enclavaPins,
-    manuallyDisabled: (deps.discoveryAdapter.getManuallyDisabledProviders?.() ?? []) as string[],
-    manuallyEnabled: (deps.discoveryAdapter.getManuallyEnabledProviders?.() ?? []) as string[],
-    setManuallyEnabled: (origins) => {
-      deps.discoveryAdapter.setManuallyEnabledProviders?.(origins);
-      deps.store.getState().setManuallyEnabledProviders(origins);
-    },
-    verify: (pin) => checkEnclavaPinListing(deps.modelManager, pin),
+    hasTransport: !!deps.hasEnclavaTransport,
+    discovered: ((deps.enclavaOrigins?.() ?? deps.discoveryAdapter.getBaseUrlsList?.() ?? []) as string[])
+      .map(safeOrigin)
+      .filter((origin: string | undefined): origin is string => !!origin),
     currentMode: () => deps.refundClient.getEnclavaMode() as TeeMode,
     setMode: (next) => deps.refundClient.setEnclavaMode(next),
     persist,
@@ -626,7 +588,7 @@ async function buildStatusOutput(
   deps: DaemonDeps,
 ): Promise<WalletStatusOutput> {
   const mode = getCurrentMode(deps);
-  const tee = currentTeeSurface(deps);
+  const tee = { mode: currentTeeMode(deps) };
 
   try {
     const walletState = await deps.walletClient.getStatus();
@@ -831,12 +793,10 @@ export function createDaemonRequestHandler(deps: {
   providerManager: ProviderManager;
   refundClient: any;
   requestResponseLogSink?: RequestResponseLogSink;
-  /** Re-prime pinned origins' signed identities; injected only when trust is loaded. */
+  /** Re-prime the candidate origins' signed identities. Always present. */
   primeEnclavaProviders?: (force?: boolean) => Promise<void>;
-  /** Loaded trust pins; absent when no pins are configured. */
-  enclavaPins?: readonly EnclavaProviderPin[];
-  /** The identity-only trust spec this process loaded at startup. */
-  enclavaTrustSpec?: EnclavaLoadedTrust;
+  /** Whether the Enclava transport exists. Always true in a real daemon. */
+  hasEnclavaTransport?: boolean;
   /** Discovery origins the daemon currently considers routable. */
   enclavaOrigins?: () => readonly string[];
   /** Persist a mode change; defaults to rewriting config.json. Injectable for tests. */
@@ -2229,11 +2189,8 @@ export function createDaemonRequestHandler(deps: {
     }
 
     if (req.method === "GET" && url.pathname === "/providers/tee") {
-      const tee = currentTeeSurface(deps);
-      const identities = (deps.enclavaPins ?? []).map((pin) =>
-        checkEnclavaPinListing(deps.modelManager, pin),
-      );
-      sendJson(res, 200, { output: { ...tee, identities } });
+      const tee = { mode: currentTeeMode(deps) };
+      sendJson(res, 200, { output: tee });
       return;
     }
 
@@ -2255,7 +2212,7 @@ export function createDaemonRequestHandler(deps: {
         if (!mode) return {
           status: 400,
           payload: {
-            error: "mode must be one of off, auto, required, exclude",
+            error: "mode must be one of off, auto, required",
             error_type: "invalid_request_error",
           },
         };
@@ -2378,8 +2335,10 @@ export function createDaemonRequestHandler(deps: {
           deps.discoveryAdapter.setManuallyEnabledProviders(manuallyEnabledProviders);
         }
 
-        // A newly enabled pinned origin must have its signed identity loaded
-        // before it can be selected; prime without touching a socket.
+        // Refresh the identity evidence already tracked for the affected
+        // origins, so a node enabled after a withdrawal is re-read before it
+        // can be selected. An origin never contacted has no entry yet; its
+        // first request primes it. No socket is touched either way.
         if (deps.primeEnclavaProviders) await deps.primeEnclavaProviders();
 
         // Recompute the review verdict so a label-based enable takes effect
@@ -2395,18 +2354,7 @@ export function createDaemonRequestHandler(deps: {
         const effectiveDisabled = new Set<string>(deps.discoveryAdapter.getDisabledProviders());
         const enabled = toEnable.filter((url) => !effectiveDisabled.has(url));
         const remainingDisabled = toEnable.filter((url) => effectiveDisabled.has(url));
-        const pinned = pinnedTeeOrigins(deps);
-        const mode = currentTeeMode(deps);
-        const enabledButIneligible = enabled.filter((url) =>
-          !isTeeEligible(mode, pinned.includes(safeOrigin(url) ?? "")),
-        );
-        const eligibleEnabled = enabled.length - enabledButIneligible.length;
-        const parts = enabledButIneligible.length > 0
-          ? [`${enabledButIneligible.length} targeted provider(s) enabled but not eligible in TEE mode ${mode}.`]
-          : [`${eligibleEnabled} targeted provider(s) currently enabled.`];
-        if (enabledButIneligible.length > 0 && eligibleEnabled > 0) {
-          parts.push(`${eligibleEnabled} targeted provider(s) enabled and TEE-eligible.`);
-        }
+        const parts = [`${enabled.length} targeted provider(s) currently enabled.`];
         if (hasLabels) {
           parts.push(`Review-label opt-in requested: ${labels.join(", ")}. Manual overrides and default labels are preserved.`);
         }
@@ -2420,7 +2368,6 @@ export function createDaemonRequestHandler(deps: {
             output: {
               message: parts.join(" "),
               enabled,
-              ...(enabledButIneligible.length > 0 ? { enabledButIneligible } : {}),
               remainingDisabled,
               skipped: skippedIndices,
               matchedUrls: labelMatch?.matchedUrls ?? [],
@@ -2792,7 +2739,7 @@ export function createDaemonRequestHandler(deps: {
               // Nodes the filter dropped; zero when `all=true`.
               hiddenCount: rows.length - providers.length,
               includeUnreachable,
-              tee: currentTeeSurface(deps),
+              tee: { mode: currentTeeMode(deps) },
             },
           }),
         );
