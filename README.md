@@ -239,6 +239,13 @@ section is a routing policy, nothing more:
 | `auto` | Appraise a connection when the selected origin publishes an admitted enclave listing; undiscovered or unattested nodes route normally. |
 | `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin that publishes an enclave claim may qualify; nothing has to be approved in advance. |
 
+An older file may still carry `enclava.pins`, `enclava.verifier`,
+`enclava.enabled` or `enclava.teeRequired`. Those keys are retired: nothing
+reads them and the next startup removes them from `config.json`, so `mode` is
+the whole section. Coverage under `required` is every origin that publishes an
+enclave claim, not a list the file narrows. `mode: "exclude"` no longer exists
+and refuses startup rather than falling back to another mode.
+
 Set the mode with `routstrd providers tee <mode>`. The running daemon saves it
 for the next restart. The switch does no network work: it does not query Nostr
 relays, contact providers or mints, or perform an appraisal. It also cannot
