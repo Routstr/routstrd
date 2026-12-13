@@ -19,6 +19,7 @@ import {
   isInsufficientBalanceError,
   isProviderTopUpUnresolvedError,
   ProviderManager,
+  type RefundResult,
 } from "@routstr/sdk/bun";
 import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
@@ -1992,50 +1993,54 @@ export function createDaemonRequestHandler(deps: {
           }
         }
 
-        let refunded = false;
-        let refundMessage: string | undefined;
-        let refundedAmount: number | undefined;
-
-        if (mintUrl) {
-          try {
-            const balanceManager = deps.refundClient.getBalanceManager();
-            if (balanceManager) {
-              const refundResult = await balanceManager.refundApiKey({
-                mintUrl,
-                baseUrl: existing.baseUrl,
-                apiKey: existing.key,
-                forceRefund: true,
-              });
-              refunded = refundResult.success;
-              refundMessage = refundResult.message;
-              if (refundResult.refundedAmount) {
-                refundedAmount = Math.floor(
-                  refundResult.refundedAmount / 1000,
-                );
-              }
-            }
-          } catch (error) {
-            refundMessage = `Refund error: ${toErrorMessage(error)}`;
-          }
-        } else {
-          refundMessage = "No mint available to refund to";
+        if (!mintUrl) {
+          sendJson(res, 409, {
+            error: "No mint available. The key was kept. Choose a mint with --mint-url.",
+            output: { baseUrl: existing.baseUrl, removed: false, refunded: false },
+          });
+          return;
         }
 
-        // refundApiKey removes the key on success; remove manually on failure.
-        if (!refunded) {
-          deps.storageAdapter.removeApiKey(existing.baseUrl);
+        // Only the SDK can retire the refunded key. Removing by URL on failure
+        // can discard unclaimed credit or a replacement key saved during the call.
+        let result: RefundResult;
+        try {
+          const manager = deps.refundClient.getBalanceManager();
+          if (!manager) throw new Error("Refund service unavailable");
+          result = await manager.refundApiKey({
+            mintUrl,
+            baseUrl: existing.baseUrl,
+            apiKey: existing.key,
+            forceRefund: true,
+          });
+        } catch (error) {
+          result = { success: false, message: toErrorMessage(error) };
+        }
+
+        const removed = deps.storageAdapter.getApiKey(existing.baseUrl)?.key !== existing.key;
+        const output = {
+          baseUrl: existing.baseUrl,
+          removed,
+          refunded: result.success,
+          refundMessage: result.message,
+          refundedAmount: result.refundedAmount === undefined
+            ? undefined
+            : Math.floor(result.refundedAmount / 1000),
+        };
+        if (!result.success || !removed) {
+          const status = removed ? "The original key is no longer stored." : "The key was kept.";
+          const message = result.success ? "Refund completed." : "Refund not confirmed.";
+          sendJson(res, result.skipped || result.success ? 409 : 502, {
+            error: `${message} ${status}`,
+            output,
+          });
+          return;
         }
 
         sendJson(res, 200, {
           output: {
-            baseUrl: existing.baseUrl,
-            removed: true,
-            refunded,
-            refundedAmount,
-            refundMessage,
-            message: refunded
-              ? `Refunded and removed API key for ${existing.baseUrl}`
-              : `Removed API key for ${existing.baseUrl} (refund failed: ${refundMessage ?? "unknown"})`,
+            ...output,
+            message: `Refunded and removed API key for ${existing.baseUrl}`,
           },
         });
       } catch (error) {

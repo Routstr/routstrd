@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { EventEmitter } from "events";
-import { createSdkStore } from "@routstr/sdk/bun";
+import { createSdkStore, createStorageAdapterFromStore } from "@routstr/sdk/bun";
 import {
   createMemoryDriver,
   createShardedDiscoveryAdapter,
@@ -943,5 +943,70 @@ describe("GET /providers?refresh=true", () => {
     expect((await call(handler, "GET", "/providers?refresh=true")).status).toBe(200);
     expect(refreshed).toBe(1);
     expect(primed).toEqual([true]);
+  });
+});
+
+describe("/keys/api/delete", () => {
+  async function setup(mint: string | null = "https://mint.example/") {
+    const { store, hydrate } = createSdkStore({ driver: createMemoryDriver() });
+    await hydrate;
+    const storage = createStorageAdapterFromStore(store);
+    const original = { baseUrl: PROVIDER_A, key: "original", balance: 42, lastUsed: null };
+    store.getState().setApiKeys([original]);
+    const manager = { refundApiKey: async () => ({ success: false }) };
+    const handler = createDaemonRequestHandler({
+      storageAdapter: storage,
+      walletAdapter: { getActiveMintUrl: () => mint, getBalances: async () => ({}) },
+      refundClient: { getBalanceManager: () => manager },
+    } as never);
+    const remove = () => call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}`);
+    return { handler, manager, storage, original, remove };
+  }
+
+  it("keeps the key and balance until a retry settles the refund", async () => {
+    const { manager, storage, original, remove } = await setup();
+    const failed = await remove();
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+    expect(failed.status).toBe(502);
+    expect(failed.json().error).toContain("key was kept");
+    expect(failed.json().output).toMatchObject({ removed: false, refunded: false });
+
+    manager.refundApiKey = async () => {
+      storage.removeApiKey(PROVIDER_A);
+      return { success: true, refundedAmount: 42000 };
+    };
+    expect((await remove()).json().output).toMatchObject({
+      removed: true, refunded: true, refundedAmount: 42,
+    });
+    expect((await remove()).json().output.removed).toBe(false);
+  });
+
+  it("keeps the key when the SDK skips a busy provider", async () => {
+    const { manager, storage, original, remove } = await setup();
+    manager.refundApiKey = async () => ({ success: false, skipped: true });
+    const res = await remove();
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+    expect(res.status).toBe(409);
+  });
+
+  it("keeps the key when no mint is available", async () => {
+    const { handler, storage, original } = await setup(null);
+    const res = await call(handler, "POST", "/keys/api/delete", { baseUrl: PROVIDER_A });
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+    expect(res.status).toBe(409);
+    expect(res.json().error).toContain("--mint-url");
+  });
+
+  it("never deletes a replacement key when the original refund throws", async () => {
+    const { manager, storage, original, remove } = await setup();
+    manager.refundApiKey = async () => {
+      storage.removeApiKey(PROVIDER_A);
+      storage.setApiKey(PROVIDER_A, "replacement");
+      throw new Error("Connection lost");
+    };
+    const res = await remove();
+    expect(storage.getApiKey(PROVIDER_A)?.key).toBe("replacement");
+    expect(res.status).toBe(502);
+    expect(res.json().output).toMatchObject({ baseUrl: original.baseUrl, removed: true, refunded: false });
   });
 });
