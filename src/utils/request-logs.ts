@@ -65,11 +65,24 @@ function provider(value: string): string {
 export function utcTime(ms: number, withMillis = false): string {
   return Number.isFinite(ms) ? new Date(ms).toISOString().slice(11, withMillis ? 23 : 19) : "--:--:--";
 }
+function attemptStatus(attempt: LifecycleAttempt): string {
+  if (attempt.httpStatus !== undefined) return String(attempt.httpStatus);
+  if (attempt.outcome === "in_progress") return "IN_PROGRESS";
+  if (attempt.outcome === "aborted") return "ABORTED";
+  if (attempt.failurePhase !== "attestation") return "NET";
+  switch (attempt.errorCode) {
+    case "ENCLAVA_PROOF_TIMEOUT": return "TEE-PROOF-TIMEOUT";
+    case "ENCLAVA_PROOF_NETWORK": return "TEE-PROOF-NET";
+    case "ENCLAVA_PROOF_HTTP":
+    case "ENCLAVA_PROOF_HTTP_TRANSIENT": return "TEE-PROOF-HTTP";
+    case "ENCLAVA_PROOF_MALFORMED": return "TEE-PROOF-MALFORMED";
+    case "ENCLAVA_PROOF_UNAVAILABLE": return "TEE-PROOF-UNAVAILABLE";
+    default: return "TEE";
+  }
+}
 export function formatRequestSummary(trace: LifecycleTrace): string {
   const statuses = [...trace.attempts].sort((a, b) => a.ordinal - b.ordinal)
-    .map((attempt) => attempt.httpStatus !== undefined ? String(attempt.httpStatus)
-      : attempt.outcome === "in_progress" ? "IN_PROGRESS"
-      : attempt.outcome === "aborted" ? "ABORTED" : "NET");
+    .map(attemptStatus);
   const request = trace.request;
   const chain = statuses.length ? statuses.join(" - ")
     : request.httpStatus !== undefined ? String(request.httpStatus) : request.outcome.toUpperCase();
@@ -110,7 +123,7 @@ export function formatRequestVerbose(trace: LifecycleTrace, logLines: RequestDia
     const details = [
       `attempt=${attempt.ordinal}`, `provider=${provider(attempt.baseUrl)}`,
       kind && `kind=${kind}`,
-      `status=${attempt.httpStatus ?? (attempt.outcome === "in_progress" ? "IN_PROGRESS" : attempt.outcome === "aborted" ? "ABORTED" : "NET")}`,
+      `status=${attemptStatus(attempt)}`,
       `outcome=${text(attempt.outcome)}`,
       failurePhase && `phase=${failurePhase}`,
       (errorType || errorCode) && `error=${[errorType, errorCode].filter(Boolean).join("/")}`,
