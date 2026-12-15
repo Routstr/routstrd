@@ -7,6 +7,7 @@ import { recoveryKey, trackRecovery, drainRecoveryWork, waitForRecoveryWork, cre
 import { installMeltQuoteExpiryHandler } from "./melt-quote-expiry";
 import { startMeltSweep } from "./melt-sweep";
 import { attachMeltOperationStates } from "./history-state";
+import { sendBolt11FromMelt } from "./send-bolt11";
 import {
   Manager,
   OperationInProgressError,
@@ -2703,6 +2704,15 @@ export async function createCocoClient(
       });
       await coco.ops.melt.execute(prepared.id);
       return "Payment sent successfully";
+    },
+
+    async sendBolt11Detailed(invoice, options) {
+      return sendBolt11FromMelt(coco.ops.melt, invoice, {
+        mintUrl: options?.mintUrl,
+        maxFee: options?.maxFee,
+        defaultMintUrl: walletConfig.defaultMintUrl,
+        waitForRecovery,
+      });
     },
 
     async checkParkedProofsSpent(url, proofs) {

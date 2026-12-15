@@ -515,6 +515,36 @@ live value (`autoModelPath`) and the value on disk (`configured`): they differ
 only when `config.json` was edited by hand, which still needs a restart to take
 effect. Manage it with `routstrd models auto-model-path`.
 
+#### Wallet Lightning payment (SDK adapter)
+```
+POST /wallet/send/bolt11
+```
+
+Request body:
+```json
+{ "invoice": "lnbc1...", "mintUrl": "https://mint.example" }
+```
+
+`mintUrl` is optional (the wallet's default mint is used otherwise). The HTTP
+route keeps its existing `{ "output": { "message", "invoice", "mintUrl" } }`
+response and reports success only when the melt is finalized.
+
+The Routstr SDK `WalletAdapter` built by `createWalletAdapter()` (see
+`src/daemon/wallet/index.ts`) also exposes the optional
+`sendBolt11(invoice, options?: { mintUrl?: string; maxFee?: number })` member
+expected by the SDK's `LightningFunding` coordinator. It pays the BOLT11 as a
+single Cashu NUT-05 melt and returns the SDK outcome union
+(`{ state: "paid" | "pending" | "failed", ... }`, with `quoteId`, `mintUrl`,
+`amount`, `unit`, effective `feePaid`, NUT-08 `changeAmount`, optional
+`preimage`, and the coco `operationId`). `pending` means the quote is `PENDING`
+or the outcome is unknown (never success, never retried); `failed` means the
+quote ended `UNPAID` and proofs were reclaimed. It throws only for pre-melt
+refusals: no trusted mint available, or a quote whose `fee_reserve` (converted
+to sats) exceeds `maxFee` (the prepared operation is canceled before throwing,
+so nothing melts). The pinned `@routstr/sdk@0.6.3` does not yet declare this
+member or export `Bolt11PaymentResult`; the local shape lives in
+`src/daemon/wallet/send-bolt11.ts` and lines up once the SDK pin moves.
+
 #### Route Request
 ```
 POST /v1/chat/completions
