@@ -981,6 +981,18 @@ describe("/keys/api/delete", () => {
     expect((await remove()).json().output.removed).toBe(false);
   });
 
+  it("reports removal without a refund when the SDK retires a missing key", async () => {
+    const { manager, storage, remove } = await setup();
+    manager.refundApiKey = async () => {
+      storage.removeApiKey(PROVIDER_A);
+      return { success: false, message: "Key not found, removed dead API key" };
+    };
+    const res = await remove();
+    expect(res.json().output).toMatchObject({ removed: true, refunded: false });
+    expect(res.status).toBe(502);
+    expect(res.json().error).toContain("no longer stored");
+  });
+
   it("keeps the key when the SDK skips a busy provider", async () => {
     const { manager, storage, original, remove } = await setup();
     manager.refundApiKey = async () => ({ success: false, skipped: true });
