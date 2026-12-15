@@ -462,8 +462,10 @@ The model catalog, as rendered by `routstrd models`: `{ output: { models, catalo
 By default this is the curated routstr21 list from Nostr. `?all=true` (the
 CLI's `--all`) returns every model the enabled providers advertise instead.
 The `catalog` field identifies the returned list (`routstr21` or `available`).
-Both catalogs come from the same cached cheapest-per-model aggregation, so a
-model listed in both has the same id, name and context length either way;
+Both catalogs come from the same cached aggregation, which picks the most
+thoroughly described copy of a multi-node model and the cheapest among equally
+described copies, so a model listed in both has the same id, name and context
+length either way;
 `?refresh=true` forces a live refresh first and combines with `all`.
 
 #### Cooldowns

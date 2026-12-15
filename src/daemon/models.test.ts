@@ -291,6 +291,230 @@ describe("createModelService.getRoutstr21Models", () => {
 });
 
 /**
+ * Aggregation folds every provider's copy of a model into one entry. Two nodes
+ * serving the same id do not always describe it equally: a cheap node may
+ * publish a bare entry with no reasoning and a conservative context window,
+ * while other nodes publish the effort allowlist and the real limits. The
+ * surviving entry is what every client integration projects (pi's
+ * thinkingLevelMap, OpenCode variants, context windows), so the richer copy
+ * must win — otherwise the cheapest node silently erases capabilities the
+ * model has for every client.
+ */
+describe("createModelService catalog metadata richness", () => {
+  function makeStore() {
+    const state: Record<string, unknown> = {
+      baseUrlsList: [],
+      setBaseUrlsList: () => {},
+      disabledProviders: [],
+      setDisabledProviders: () => {},
+      manuallyDisabledProviders: [],
+      manuallyEnabledProviders: [],
+    };
+    return { getState: () => state } as unknown as SdkStore;
+  }
+
+  function makeModelManager(cached: Record<string, unknown[]>) {
+    return {
+      fetchRoutstr21Models: async () => ["gpt-6.3-astra"],
+      getAllCachedModels: () => cached,
+      getBaseUrls: () => Object.keys(cached),
+      bootstrapProviders: async () => Object.keys(cached),
+      syncReviewedProvidersFromNostr: async () => null,
+      fetchModels: async () => Object.values(cached).flat(),
+    } as never;
+  }
+
+  const richReasoning = {
+    mandatory: true,
+    default_enabled: true,
+    supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+    default_effort: "medium",
+  };
+
+  it("prefers the copy that publishes reasoning over a cheaper bare one", async () => {
+    // The astra shape measured on a live cache: the bare node is strictly
+    // cheaper, so price-first aggregation erases the allowlist.
+    const bare = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 262144,
+      top_provider: { context_length: 262144, max_completion_tokens: 128000 },
+      sats_pricing: { prompt: 0.008869, completion: 0.044344 },
+    };
+    const rich = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.019201, completion: 0.096005 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://cheap.example/": [bare],
+        "https://rich.example/": [rich],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getRoutstr21Models();
+
+    expect(models).toHaveLength(1);
+    expect(models[0]!.context_length).toBe(1050000);
+    expect((models[0] as Record<string, unknown>).reasoning).toEqual(richReasoning);
+  });
+
+  it("still picks the cheapest copy when both describe the model equally", async () => {
+    const pricey = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.02, completion: 0.1 },
+    };
+    const cheap = {
+      ...pricey,
+      name: "Cheaper copy",
+      sats_pricing: { prompt: 0.01, completion: 0.05 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://pricey.example/": [pricey],
+        "https://cheap.example/": [cheap],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getRoutstr21Models();
+
+    expect(models[0]!.name).toBe("Cheaper copy");
+  });
+
+  it("prefers a published completion limit when reasoning is equal", async () => {
+    const noLimit = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 1050000,
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.01, completion: 0.05 },
+    };
+    const withLimit = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.02, completion: 0.1 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://cheap.example/": [noLimit],
+        "https://rich.example/": [withLimit],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getRoutstr21Models();
+
+    expect((models[0] as Record<string, unknown>).top_provider).toEqual({
+      context_length: 1050000,
+      max_completion_tokens: 128000,
+    });
+  });
+
+  it("prefers the wider context window when reasoning and limits are equal", async () => {
+    const small = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 262144,
+      top_provider: { context_length: 262144, max_completion_tokens: 128000 },
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.01, completion: 0.05 },
+    };
+    const wide = {
+      ...small,
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      sats_pricing: { prompt: 0.02, completion: 0.1 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://small.example/": [small],
+        "https://wide.example/": [wide],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getRoutstr21Models();
+
+    expect(models[0]!.context_length).toBe(1050000);
+  });
+
+  it("keeps reasoning-only (mandatory, no effort allowlist) below a full allowlist", async () => {
+    const mandatoryOnly = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      reasoning: { mandatory: true },
+      sats_pricing: { prompt: 0.01, completion: 0.05 },
+    };
+    const withAllowlist = {
+      ...mandatoryOnly,
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.02, completion: 0.1 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://mandatory.example/": [mandatoryOnly],
+        "https://allowlist.example/": [withAllowlist],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getRoutstr21Models();
+
+    expect((models[0] as Record<string, unknown>).reasoning).toEqual(richReasoning);
+  });
+
+  it("applies the same richer-copy rule to the available catalog", async () => {
+    const bare = {
+      id: "gpt-6.3-astra",
+      name: "GPT-6.3 Astra",
+      context_length: 262144,
+      top_provider: { context_length: 262144, max_completion_tokens: 128000 },
+      sats_pricing: { prompt: 0.008869, completion: 0.044344 },
+    };
+    const rich = {
+      ...bare,
+      context_length: 1050000,
+      top_provider: { context_length: 1050000, max_completion_tokens: 128000 },
+      reasoning: richReasoning,
+      sats_pricing: { prompt: 0.019201, completion: 0.096005 },
+    };
+    const service = createModelService(
+      makeModelManager({
+        "https://cheap.example/": [bare],
+        "https://rich.example/": [rich],
+      }),
+      {} as never,
+      makeStore(),
+    );
+
+    const models = await service.getAvailableModels();
+
+    expect(models[0]!.context_length).toBe(1050000);
+    expect((models[0] as Record<string, unknown>).reasoning).toEqual(richReasoning);
+  });
+});
+
+/**
  * `getAvailableModels` backs `routstrd models --all`: the providers' whole
  * catalog, not just the curated routstr21 list. It must stay a view over the
  * same cache the curated list reads — a second aggregation would let the two
