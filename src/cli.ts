@@ -88,6 +88,11 @@ import {
   historyStatus,
   isHistoryEntryType,
 } from "./utils/history";
+import {
+  findAlternativeMints,
+  parseBolt11AmountSats,
+  type MintBalance,
+} from "./utils/send-mint";
 import { generateSecretKey, nip19 } from "nostr-tools";
 import { generateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
@@ -3629,12 +3634,296 @@ program
     await runUsageTui();
   });
 
+const INSUFFICIENT_SEND_ERROR = /not enough proofs|insufficient balance/i;
+
+interface WalletSendMintOptions {
+  mintUrl?: string;
+  anyMint: boolean;
+  requiredAmount?: number;
+}
+
+type MintChoice =
+  | { kind: "default" }
+  | { kind: "mint"; mintUrl: string }
+  | { kind: "abort" }
+  | { kind: "unavailable"; message: string };
+
+async function fetchMintBalanceState(): Promise<{
+  balances: Record<string, number>;
+  defaultMint: string | null;
+} | null> {
+  try {
+    const balanceResult = await callDaemon("/wallet/balance");
+    if (balanceResult.error) return null;
+    const output = balanceResult.output as
+      | { balances?: Record<string, number>; activeMint?: string | null }
+      | undefined;
+    let defaultMint = output?.activeMint ?? null;
+    if (!defaultMint) {
+      const mintsResult = await callDaemon("/wallet/mints");
+      if (!mintsResult.error) {
+        defaultMint =
+          (mintsResult.output as { defaultMint?: string | null } | undefined)
+            ?.defaultMint ?? null;
+      }
+    }
+    return { balances: output?.balances ?? {}, defaultMint };
+  } catch {
+    return null;
+  }
+}
+
+async function promptForAlternativeMint(args: {
+  phase: "preflight" | "retry";
+  defaultMint: string;
+  defaultBalance: number;
+  requiredAmount: number;
+  alternatives: MintBalance[];
+}): Promise<boolean> {
+  const lines =
+    args.phase === "preflight"
+      ? [
+          `Default mint ${args.defaultMint} only has ${args.defaultBalance} sats, but ${args.requiredAmount} sats is needed.`,
+        ]
+      : [
+          `Default mint ${args.defaultMint} could not cover a ${args.requiredAmount}-sat send.`,
+        ];
+  if (args.alternatives.length > 1) {
+    lines.push("Mints with enough balance:");
+    for (const alt of args.alternatives) {
+      lines.push(`  ${alt.mintUrl} (${alt.balance} sats)`);
+    }
+  }
+  const best = args.alternatives[0]!;
+  lines.push(
+    args.alternatives.length > 1
+      ? `Send from ${best.mintUrl} instead? [y/N] `
+      : `Send from ${best.mintUrl} (${best.balance} sats) instead? [y/N] `,
+  );
+  const rl = require("readline").createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    const answer = await new Promise<string>((resolve) => {
+      let settled = false;
+      const done = (value: string) => {
+        if (settled) return;
+        settled = true;
+        resolve(value.trim().toLowerCase());
+      };
+      rl.question(lines.join("\n"), done);
+      // Ctrl+D / EOF closes the interface without answering; treat as "no".
+      rl.once("close", () => done(""));
+    });
+    return answer === "y" || answer === "yes";
+  } finally {
+    rl.close();
+  }
+}
+
+function unavailableMintMessage(args: {
+  phase: "preflight" | "retry";
+  defaultMint: string;
+  defaultBalance: number;
+  requiredAmount: number;
+  alternatives: MintBalance[];
+}): string {
+  const list = args.alternatives
+    .map((alt) => `${alt.mintUrl} (${alt.balance} sats)`)
+    .join(", ");
+  const lead =
+    args.phase === "preflight"
+      ? `Default mint ${args.defaultMint} only has ${args.defaultBalance} sats, but ${args.requiredAmount} sats is needed.`
+      : `Default mint ${args.defaultMint} could not cover a ${args.requiredAmount}-sat send, but other mints can.`;
+  return (
+    `${lead}\n` +
+    `Other mints with enough balance: ${list}.\n` +
+    "Re-run with --any-mint to use the best one, or --mint-url <mint> to choose."
+  );
+}
+
+async function chooseMintForSend(options: {
+  requiredAmount: number;
+  anyMint: boolean;
+  phase: "preflight" | "retry";
+}): Promise<MintChoice> {
+  const state = await fetchMintBalanceState();
+  if (!state?.defaultMint) return { kind: "default" };
+
+  const { balances, defaultMint } = state;
+  const defaultBalance = balances[defaultMint] ?? 0;
+  if (options.phase === "preflight" && defaultBalance >= options.requiredAmount) {
+    return { kind: "default" };
+  }
+
+  const alternatives = findAlternativeMints(
+    balances,
+    [defaultMint],
+    options.requiredAmount,
+  );
+  if (alternatives.length === 0) return { kind: "default" };
+  const best = alternatives[0]!;
+
+  if (options.anyMint) {
+    console.error(
+      `Using ${best.mintUrl} (${best.balance} sats) instead of ${defaultMint} (${defaultBalance} sats).`,
+    );
+    return { kind: "mint", mintUrl: best.mintUrl };
+  }
+
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return {
+      kind: "unavailable",
+      message: unavailableMintMessage({
+        phase: options.phase,
+        defaultMint,
+        defaultBalance,
+        requiredAmount: options.requiredAmount,
+        alternatives,
+      }),
+    };
+  }
+
+  const promptArgs = {
+    phase: options.phase,
+    defaultMint,
+    defaultBalance,
+    requiredAmount: options.requiredAmount,
+    alternatives,
+  };
+  return (await promptForAlternativeMint(promptArgs))
+    ? { kind: "mint", mintUrl: best.mintUrl }
+    : { kind: "abort" };
+}
+
+function printWalletCommandOutput(output: unknown): void {
+  if (typeof output === "string") {
+    console.log(output);
+    return;
+  }
+  try {
+    const formatted = JSON.stringify(output, null, 2);
+    console.log(formatted ?? String(output));
+  } catch {
+    console.log(String(output));
+  }
+}
+
+/**
+ * Send from a wallet route, falling back to another mint when the default
+ * mint cannot cover the amount. `--any-mint` picks the best alternative
+ * automatically; otherwise a terminal is prompted and non-interactive
+ * invocations get the alternative list plus a flag hint.
+ */
+async function sendWalletRequest(
+  path: string,
+  baseBody: Record<string, unknown>,
+  options: WalletSendMintOptions,
+): Promise<void> {
+  if (options.mintUrl && options.anyMint) {
+    console.error("--any-mint cannot be combined with --mint-url");
+    process.exit(1);
+  }
+  await warnIfWalletRecovering();
+
+  const explicitMintUrl = options.mintUrl?.trim()
+    ? options.mintUrl.trim()
+    : undefined;
+  const requiredAmount = options.requiredAmount;
+  let mintUrl = explicitMintUrl;
+
+  if (mintUrl === undefined && requiredAmount !== undefined) {
+    const choice = await chooseMintForSend({
+      requiredAmount,
+      anyMint: options.anyMint,
+      phase: "preflight",
+    });
+    if (choice.kind === "unavailable") {
+      console.error(choice.message);
+      process.exit(1);
+    }
+    if (choice.kind === "abort") {
+      console.log("Aborted.");
+      return;
+    }
+    if (choice.kind === "mint") mintUrl = choice.mintUrl;
+  }
+
+  let retried = false;
+  for (;;) {
+    let result: CommandResponse | undefined;
+    let failureMessage: string | undefined;
+    try {
+      await ensureDaemonRunning();
+      result = await callDaemon(path, {
+        method: "POST",
+        body: mintUrl === undefined ? baseBody : { ...baseBody, mintUrl },
+      });
+      if (result.error) failureMessage = result.error;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        message.includes("fetch failed") ||
+        message.includes("Connection refused")
+      ) {
+        console.error("Daemon is not running and failed to auto-start");
+        process.exit(1);
+      }
+      failureMessage = message;
+    }
+
+    if (failureMessage === undefined && result) {
+      if (result.output !== undefined) printWalletCommandOutput(result.output);
+      return;
+    }
+
+    const failure = failureMessage ?? "Send failed";
+    const canRetry =
+      !retried &&
+      explicitMintUrl === undefined &&
+      mintUrl === undefined &&
+      requiredAmount !== undefined &&
+      INSUFFICIENT_SEND_ERROR.test(failure);
+    if (!canRetry) {
+      console.error(failure);
+      process.exit(1);
+    }
+
+    retried = true;
+    const choice = await chooseMintForSend({
+      requiredAmount,
+      anyMint: options.anyMint,
+      phase: "retry",
+    });
+    if (choice.kind === "unavailable") {
+      console.error(choice.message);
+      process.exit(1);
+    }
+    if (choice.kind === "abort") {
+      console.log("Aborted.");
+      return;
+    }
+    if (choice.kind === "mint") {
+      mintUrl = choice.mintUrl;
+      continue;
+    }
+    console.error(failure);
+    process.exit(1);
+  }
+}
+
 program
   .command("send <target>")
   .description(
     "Shortcut: numbers send Cashu, non-numbers pay a Lightning invoice",
   )
   .option("--mint-url <url>", "Mint URL to use")
+  .option(
+    "-a, --any-mint",
+    "Use another mint with enough balance if the default mint cannot cover the send",
+    false,
+  )
   .option(
     "--offline",
     "Send the closest available proofs without a swap; finalize manually",
@@ -3647,24 +3936,33 @@ program
   .action(
     async (
       target: string,
-      options: { mintUrl?: string; offline: boolean; overpayCap?: string | boolean },
+      options: {
+        mintUrl?: string;
+        anyMint: boolean;
+        offline: boolean;
+        overpayCap?: string | boolean;
+      },
     ) => {
-      await warnIfWalletRecovering();
       if (isPositiveIntegerString(target)) {
         const overpayCap = parseOverpayCapOrExit(options.overpayCap);
         if (overpayCap !== undefined && !options.offline) {
           console.error("--overpay-cap requires --offline");
           process.exit(1);
         }
-        await handleDaemonCommand("/wallet/send/cashu", {
-          method: "POST",
-          body: {
-            amount: parsePositiveIntOrExit(target, "amount"),
-            mintUrl: options.mintUrl,
+        const amount = parsePositiveIntOrExit(target, "amount");
+        await sendWalletRequest(
+          "/wallet/send/cashu",
+          {
+            amount,
             offline: options.offline,
             ...(overpayCap !== undefined ? { overpayCap } : {}),
           },
-        });
+          {
+            mintUrl: options.mintUrl,
+            anyMint: options.anyMint,
+            requiredAmount: amount,
+          },
+        );
         return;
       }
       if (options.offline) {
@@ -3676,13 +3974,15 @@ program
         process.exit(1);
       }
 
-      await handleDaemonCommand("/wallet/send/bolt11", {
-        method: "POST",
-        body: {
-          invoice: target,
+      await sendWalletRequest(
+        "/wallet/send/bolt11",
+        { invoice: target },
+        {
           mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: parseBolt11AmountSats(target),
         },
-      });
+      );
     },
   );
 
@@ -4333,6 +4633,11 @@ walletSendCmd
   .description("Create a Cashu token to send")
   .option("--mint-url <url>", "Mint URL to use")
   .option(
+    "-a, --any-mint",
+    "Use another mint with enough balance if the default mint cannot cover the send",
+    false,
+  )
+  .option(
     "--offline",
     "Send the closest available proofs without a swap; finalize manually",
     false,
@@ -4344,23 +4649,32 @@ walletSendCmd
   .action(
     async (
       amount: string,
-      options: { mintUrl?: string; offline: boolean; overpayCap?: string | boolean },
+      options: {
+        mintUrl?: string;
+        anyMint: boolean;
+        offline: boolean;
+        overpayCap?: string | boolean;
+      },
     ) => {
-      await warnIfWalletRecovering();
       const overpayCap = parseOverpayCapOrExit(options.overpayCap);
       if (overpayCap !== undefined && !options.offline) {
         console.error("--overpay-cap requires --offline");
         process.exit(1);
       }
-      await handleDaemonCommand("/wallet/send/cashu", {
-        method: "POST",
-        body: {
-          amount: parsePositiveIntOrExit(amount, "amount"),
-          mintUrl: options.mintUrl,
+      const amountValue = parsePositiveIntOrExit(amount, "amount");
+      await sendWalletRequest(
+        "/wallet/send/cashu",
+        {
+          amount: amountValue,
           offline: options.offline,
           ...(overpayCap !== undefined ? { overpayCap } : {}),
         },
-      });
+        {
+          mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: amountValue,
+        },
+      );
     },
   );
 
@@ -4405,16 +4719,27 @@ walletSendCmd
   .command("bolt11 <invoice>")
   .description("Pay a Lightning invoice")
   .option("--mint-url <url>", "Mint URL to use")
-  .action(async (invoice: string, options: { mintUrl?: string }) => {
-    await warnIfWalletRecovering();
-    await handleDaemonCommand("/wallet/send/bolt11", {
-      method: "POST",
-      body: {
-        invoice,
-        mintUrl: options.mintUrl,
-      },
-    });
-  });
+  .option(
+    "-a, --any-mint",
+    "Use another mint with enough balance if the default mint cannot cover the send",
+    false,
+  )
+  .action(
+    async (
+      invoice: string,
+      options: { mintUrl?: string; anyMint: boolean },
+    ) => {
+      await sendWalletRequest(
+        "/wallet/send/bolt11",
+        { invoice },
+        {
+          mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: parseBolt11AmountSats(invoice),
+        },
+      );
+    },
+  );
 
 const walletMintsCmd = walletCmd
   .command("mints")
