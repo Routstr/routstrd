@@ -1,6 +1,8 @@
-import { describe, expect, it, mock } from "bun:test";
+import { describe, expect, it, mock, spyOn } from "bun:test";
+import { logger } from "../../utils/logger";
 import type { MeltOperation } from "@cashu/coco-core";
 import {
+  amountInSats,
   feeReserveInSats,
   mapMeltOperationToPaymentResult,
   sendBolt11FromMelt,
@@ -315,11 +317,18 @@ describe("sendBolt11FromMelt", () => {
   });
 
   it("cancels and returns failed when execute threw before leaving prepared", async () => {
+    let cancelled = false;
     const { melt, cancel } = fakeMelt({
       execute: async () => {
         throw new Error("mint unreachable before melt");
       },
-      get: async () => operation({ state: "prepared" }),
+      get: async () =>
+        cancelled
+          ? operation({ state: "rolled_back", error: "melt never started" })
+          : operation({ state: "prepared" }),
+    });
+    cancel.mockImplementation(async () => {
+      cancelled = true;
     });
     const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
       mintUrl: MINT,
@@ -329,7 +338,212 @@ describe("sendBolt11FromMelt", () => {
       "op-1",
       "Melt execution failed before the melt started",
     );
+    expect(result).toMatchObject({
+      state: "failed",
+      reason: "melt never started",
+    });
+  });
+
+  it("returns pending, not failed, when cancellation fails after an execute failure", async () => {
+    const { melt, execute, cancel, get } = fakeMelt({
+      execute: async () => {
+        throw new Error("execute failed");
+      },
+      get: async () => operation({ state: "prepared" }),
+    });
+    cancel.mockRejectedValueOnce(new Error("lock held"));
+    const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+      mintUrl: MINT,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(result).toEqual({
+      state: "pending",
+      mintUrl: MINT,
+      quoteId: "quote-1",
+      operationId: "op-1",
+    });
+  });
+
+  it("does not attempt to cancel an init operation (coco cancel rejects init)", async () => {
+    const { melt, cancel } = fakeMelt({
+      execute: async () => {
+        throw new Error("execute failed");
+      },
+      get: async () => operation({ state: "init" } as never),
+    });
+    const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+      mintUrl: MINT,
+    });
+    expect(cancel).not.toHaveBeenCalled();
     expect(result).toMatchObject({ state: "failed" });
+  });
+
+  it("refuses a quote whose prepared amount does not match expectedAmountSats", async () => {
+    const { melt, prepare, execute, get, cancel } = fakeMelt({
+      prepared: operation({ state: "prepared", amount: 210 }),
+    });
+    await expect(
+      sendBolt11FromMelt(melt, "lnbc1invoice", {
+        mintUrl: MINT,
+        expectedAmountSats: 100,
+      }),
+    ).rejects.toThrow("does not match expectedAmountSats");
+    expect(prepare).toHaveBeenCalledTimes(1);
+    expect(execute).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(cancel).toHaveBeenCalledWith(
+      "op-1",
+      "Melt amount does not match expectedAmountSats",
+    );
+  });
+
+  it("allows a quote whose prepared amount matches expectedAmountSats", async () => {
+    const { melt, execute } = fakeMelt({
+      prepared: operation({ state: "prepared", amount: 210 }),
+      execute: async () => operation({ state: "finalized" }),
+    });
+    const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+      mintUrl: MINT,
+      expectedAmountSats: 210,
+    });
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(result.state).toBe("paid");
+  });
+
+  it("compares expectedAmountSats against an msat quote amount in sats", async () => {
+    expect(amountInSats(210_000, "msat")).toBe(210);
+    expect(amountInSats(210, "sat")).toBe(210);
+
+    const mismatch = fakeMelt({
+      prepared: operation({
+        state: "prepared",
+        unit: "msat",
+        amount: 210_000,
+      }),
+    });
+    await expect(
+      sendBolt11FromMelt(mismatch.melt, "lnbc1invoice", {
+        mintUrl: MINT,
+        expectedAmountSats: 211,
+      }),
+    ).rejects.toThrow("does not match expectedAmountSats");
+    expect(mismatch.execute).not.toHaveBeenCalled();
+
+    const match = fakeMelt({
+      prepared: operation({
+        state: "prepared",
+        unit: "msat",
+        amount: 210_000,
+      }),
+      execute: async () =>
+        operation({ state: "finalized", unit: "msat", amount: 210_000 }),
+    });
+    const result = await sendBolt11FromMelt(match.melt, "lnbc1invoice", {
+      mintUrl: MINT,
+      expectedAmountSats: 210,
+    });
+    expect(match.execute).toHaveBeenCalledTimes(1);
+    expect(result).toMatchObject({ state: "paid", unit: "msat" });
+  });
+
+  it("rejects an invalid expectedAmountSats before preparing", async () => {
+    for (const expectedAmountSats of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      const { melt, prepare, execute } = fakeMelt();
+      await expect(
+        sendBolt11FromMelt(melt, "lnbc1invoice", {
+          mintUrl: MINT,
+          expectedAmountSats,
+        }),
+      ).rejects.toThrow("expectedAmountSats");
+      expect(prepare).not.toHaveBeenCalled();
+      expect(execute).not.toHaveBeenCalled();
+    }
+  });
+
+  it("returns pending when amount refusal cancellation fails and proofs stay reserved", async () => {
+    const { melt, execute, cancel } = fakeMelt({
+      prepared: operation({ state: "prepared", amount: 210 }),
+      get: async () => operation({ state: "prepared", amount: 210 }),
+    });
+    cancel.mockRejectedValueOnce(new Error("lock held"));
+    const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+      mintUrl: MINT,
+      expectedAmountSats: 100,
+    });
+    expect(result).toEqual({
+      state: "pending",
+      mintUrl: MINT,
+      quoteId: "quote-1",
+      operationId: "op-1",
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns pending when maxFee refusal cancellation fails and proofs stay reserved", async () => {
+    const { melt, execute, cancel } = fakeMelt({
+      prepared: operation({ state: "prepared", fee_reserve: 11 }),
+      get: async () => operation({ state: "prepared", fee_reserve: 11 }),
+    });
+    cancel.mockRejectedValueOnce(new Error("lock held"));
+    const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+      mintUrl: MINT,
+      maxFee: 10,
+    });
+    expect(result).toEqual({
+      state: "pending",
+      mintUrl: MINT,
+      quoteId: "quote-1",
+      operationId: "op-1",
+    });
+    expect(execute).not.toHaveBeenCalled();
+    expect(cancel).toHaveBeenCalledTimes(1);
+  });
+
+  it("throws a fee refusal if cancellation failed but the operation is confirmed rolled back", async () => {
+    const { melt, execute, cancel } = fakeMelt({
+      prepared: operation({ state: "prepared", fee_reserve: 11 }),
+      get: async () => operation({ state: "rolled_back" }),
+    });
+    cancel.mockRejectedValueOnce(new Error("lock held"));
+    await expect(
+      sendBolt11FromMelt(melt, "lnbc1invoice", {
+        mintUrl: MINT,
+        maxFee: 10,
+      }),
+    ).rejects.toThrow("exceeds maxFee");
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it("logs only a controlled error category, never raw error text containing invoice secrets", async () => {
+    const warn = spyOn(logger, "warn");
+    try {
+      const secret = "lnbc1secretinvoice";
+      const customError = (message: string) =>
+        Object.assign(new Error(message), { name: "ProviderMintError" });
+      const { melt, cancel } = fakeMelt({
+        execute: async () => {
+          throw customError(secret);
+        },
+        get: async () => {
+          throw customError(`lookup failed for ${secret}`);
+        },
+      });
+      cancel.mockRejectedValueOnce(customError(`cancel failed for ${secret}`));
+
+      const result = await sendBolt11FromMelt(melt, "lnbc1invoice", {
+        mintUrl: MINT,
+      });
+      expect(result.state).toBe("pending");
+      const logged = JSON.stringify(warn.mock.calls);
+      expect(logged).not.toContain(secret);
+      expect(logged).toContain("unknown_error");
+    } finally {
+      warn.mockRestore();
+    }
   });
 
   it("refuses a quote whose fee reserve exceeds maxFee before execute", async () => {

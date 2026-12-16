@@ -49,6 +49,12 @@ export interface SendBolt11Options {
   mintUrl?: string;
   /** Maximum mint fee reserve in sats; checked before anything melts. */
   maxFee?: number;
+  /**
+   * Authorized invoice amount in sats. When set, the prepared melt quote's
+   * amount must match it (converted from msat if needed) before execution;
+   * a mismatch refuses the quote without melting.
+   */
+  expectedAmountSats?: number;
 }
 
 /** Minimal subset of coco's melt ops used by this module. */
@@ -96,10 +102,39 @@ export function feeReserveInSats(feeReserve: number, unit: string): number {
   return unit === "msat" ? feeReserve / 1000 : feeReserve;
 }
 
+/** Convert a quote amount (in the quote's `unit`) to sats. */
+export function amountInSats(amount: number, unit: string): number {
+  return unit === "msat" ? amount / 1000 : amount;
+}
+
 function errorMessage(error: unknown): string | undefined {
   if (error instanceof Error) return error.message;
   if (typeof error === "string" && error.length > 0) return error;
   return undefined;
+}
+
+// Error messages from coco/mint/transport can carry invoice or request text
+// (a provider BOLT11 is a recovery credential), so logs only get a controlled
+// category name plus non-secret identifiers.
+const SAFE_ERROR_NAMES = new Set([
+  "Error",
+  "TypeError",
+  "RangeError",
+  "AbortError",
+  "NetworkError",
+  "HttpResponseError",
+  "MintOperationError",
+  "MintFetchError",
+  "OperationInProgressError",
+  "UnknownMintError",
+  "ProofValidationError",
+]);
+
+function errorCategory(error: unknown): string {
+  if (error instanceof Error && SAFE_ERROR_NAMES.has(error.name)) {
+    return error.name;
+  }
+  return typeof error === "string" ? "string_error" : "unknown_error";
 }
 
 /**
@@ -178,15 +213,14 @@ export function mapMeltOperationToPaymentResult(
           "Melt operation was never prepared",
       };
     case "prepared":
+      // Nothing melted, but the prepared operation still holds reserved proofs
+      // until cancellation is confirmed. Never report failed (proofs reclaimed)
+      // while that is unresolved.
       return {
-        state: "failed",
+        state: "pending",
         mintUrl: operation.mintUrl,
         quoteId: operation.quoteId,
         operationId: operation.id,
-        reason:
-          operation.error ??
-          errorMessage(fallback.error) ??
-          "Melt operation was never executed",
       };
   }
 }
@@ -195,26 +229,112 @@ async function cancelPrepared(
   melt: Bolt11MeltSource,
   operationId: string,
   reason: string,
-): Promise<void> {
-  if (typeof melt.cancel !== "function") return;
+): Promise<boolean> {
+  if (typeof melt.cancel !== "function") return false;
   try {
     await melt.cancel(operationId, reason);
+    return true;
   } catch (error) {
     logger.warn("Could not cancel prepared melt operation", {
       operationId,
-      error: errorMessage(error),
+      error: errorCategory(error),
+    });
+    return false;
+  }
+}
+
+async function readMeltOperation(
+  melt: Bolt11MeltSource,
+  operationId: string,
+  stage: string,
+): Promise<MeltOperation | null> {
+  try {
+    return await melt.get(operationId);
+  } catch (error) {
+    logger.warn(
+      "Could not reload melt operation after execute failure; payment outcome is unknown",
+      {
+        operationId,
+        stage,
+        error: errorCategory(error),
+      },
+    );
+    return null;
+  }
+}
+
+function quoteIdOf(operation: MeltOperation): string | undefined {
+  return "quoteId" in operation && typeof operation.quoteId === "string"
+    ? operation.quoteId
+    : undefined;
+}
+
+function pendingMeltResult(
+  mintUrl: string,
+  quoteId: string | undefined,
+  operationId: string,
+): Bolt11PaymentResult {
+  return {
+    state: "pending",
+    mintUrl,
+    ...(quoteId !== undefined ? { quoteId } : {}),
+    operationId,
+  };
+}
+
+type PreparedMelt = Extract<MeltOperation, { state: "prepared" }>;
+
+/**
+ * Refuse a prepared (never-executed) quote. Canceling releases its reserved
+ * proofs; if cancellation fails, reload and classify the actual state. Returns
+ * `null` only when it is confirmed that no proofs remain reserved (or they were
+ * reclaimed), so the caller may throw the pre-melt refusal. Returns a `pending`
+ * result when proof recovery cannot be confirmed.
+ */
+async function refusePreparedMelt(
+  melt: Bolt11MeltSource,
+  prepared: PreparedMelt,
+  targetMint: string,
+  cancelReason: string,
+): Promise<Bolt11PaymentResult | null> {
+  if (await cancelPrepared(melt, prepared.id, cancelReason)) return null;
+  const current = await readMeltOperation(melt, prepared.id, "refusal");
+  if (!current) {
+    return pendingMeltResult(targetMint, prepared.quoteId, prepared.id);
+  }
+  if (current.state === "finalized") {
+    return mapMeltOperationToPaymentResult(current, {
+      mintUrl: targetMint,
+      quoteId: prepared.quoteId,
+      operationId: prepared.id,
     });
   }
+  if (
+    current.state === "failed" ||
+    current.state === "rolled_back" ||
+    current.state === "init"
+  ) {
+    return null;
+  }
+  // prepared / pending / executing / rolling_back: proof release is not
+  // confirmed, so this is unresolved rather than a definitive refusal/failure.
+  return pendingMeltResult(
+    current.mintUrl || targetMint,
+    quoteIdOf(current) ?? prepared.quoteId,
+    current.id,
+  );
 }
 
 /**
  * Perform one BOLT11 melt and report its outcome in the SDK contract shape.
  *
  * Throws only for refusals before a melt executes: no mint available, quote
- * preparation failure, or `maxFee` below the quote's mint fee reserve (the
- * prepared operation is canceled to release its reserved proofs first, and
- * nothing has melted). Once execute has started, every outcome is returned as
- * `paid`, `pending` or `failed`.
+ * preparation failure, `expectedAmountSats` mismatch, or `maxFee` below the
+ * quote's mint fee reserve. A prepared quote is canceled to release its
+ * reserved proofs first; if cancellation cannot be confirmed, the outcome is
+ * returned as unresolved (`pending`) instead of a definitive refusal/failure.
+ * Once execute has started, every outcome is returned as `paid`, `pending` or
+ * `failed`.
  */
 export async function sendBolt11FromMelt(
   melt: Bolt11MeltSource,
@@ -222,6 +342,14 @@ export async function sendBolt11FromMelt(
   options: SendBolt11FromMeltOptions = {},
 ): Promise<Bolt11PaymentResult> {
   const targetMint = resolveBolt11Mint(options.mintUrl, options.defaultMintUrl);
+  if (
+    options.expectedAmountSats !== undefined &&
+    (typeof options.expectedAmountSats !== "number" ||
+      !Number.isFinite(options.expectedAmountSats) ||
+      options.expectedAmountSats <= 0)
+  ) {
+    throw new Error("expectedAmountSats must be a positive finite number");
+  }
   await options.waitForRecovery?.(targetMint);
 
   const prepared = await melt.prepare({
@@ -229,6 +357,25 @@ export async function sendBolt11FromMelt(
     method: "bolt11",
     methodData: { invoice },
   });
+
+  if (options.expectedAmountSats !== undefined) {
+    // The mint's prepared quote is what will actually melt, so verify it
+    // against the amount the caller authorized (converted from msat if needed)
+    // before anything executes.
+    const preparedAmountSats = amountInSats(prepared.amount, prepared.unit);
+    if (preparedAmountSats !== options.expectedAmountSats) {
+      const unresolved = await refusePreparedMelt(
+        melt,
+        prepared,
+        targetMint,
+        "Melt amount does not match expectedAmountSats",
+      );
+      if (unresolved) return unresolved;
+      throw new Error(
+        `Melt amount (${preparedAmountSats} sat) does not match expectedAmountSats (${options.expectedAmountSats} sat)`,
+      );
+    }
+  }
 
   if (options.maxFee !== undefined) {
     // `maxFee` caps the quote's NUT-05 fee reserve (`fee_reserve`, converted to
@@ -238,7 +385,13 @@ export async function sendBolt11FromMelt(
     // caller treats the attempt as not dispatched.
     const reserveSats = feeReserveInSats(prepared.fee_reserve, prepared.unit);
     if (!(reserveSats <= options.maxFee)) {
-      await cancelPrepared(melt, prepared.id, "Melt fee reserve exceeds maxFee");
+      const unresolved = await refusePreparedMelt(
+        melt,
+        prepared,
+        targetMint,
+        "Melt fee reserve exceeds maxFee",
+      );
+      if (unresolved) return unresolved;
       throw new Error(
         `Melt fee reserve (${reserveSats} sat) exceeds maxFee (${options.maxFee} sat)`,
       );
@@ -251,26 +404,21 @@ export async function sendBolt11FromMelt(
     operation = await melt.execute(prepared.id);
   } catch (error) {
     executionError = error;
-    try {
-      operation = await melt.get(prepared.id);
-    } catch (lookupError) {
-      logger.warn(
-        "Could not reload melt operation after execute failure; payment outcome is unknown",
-        {
-          operationId: prepared.id,
-          error: errorMessage(error),
-          lookupError: errorMessage(lookupError),
-        },
-      );
-      operation = null;
-    }
-    if (operation?.state === "init" || operation?.state === "prepared") {
+    operation = await readMeltOperation(melt, prepared.id, "execute_failure");
+    if (operation?.state === "prepared") {
       // execute threw before the melt left the wallet. Reclaim whatever the
-      // prepare reserved so a refused attempt cannot strand proofs.
+      // prepare reserved, then reload to classify the actual persisted state.
+      // (`init` has no prepared data/proof reservations and coco's cancel only
+      // accepts `prepared`.)
       await cancelPrepared(
         melt,
         operation.id,
         "Melt execution failed before the melt started",
+      );
+      operation = await readMeltOperation(
+        melt,
+        operation.id,
+        "execute_failure_cancel",
       );
     }
   }
@@ -288,7 +436,7 @@ export async function sendBolt11FromMelt(
         mintUrl: result.mintUrl,
         quoteId: result.quoteId,
         operationId: result.operationId,
-        error: errorMessage(executionError),
+        error: errorCategory(executionError),
       },
     );
   }

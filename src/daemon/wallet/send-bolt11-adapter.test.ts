@@ -38,11 +38,13 @@ describe("walletAdapter.sendBolt11", () => {
     const result = await adapter.sendBolt11!("lnbc1invoice", {
       mintUrl: OTHER_MINT,
       maxFee: 5,
+      expectedAmountSats: 210,
     });
 
     expect(detailed).toHaveBeenCalledWith("lnbc1invoice", {
       mintUrl: OTHER_MINT,
       maxFee: 5,
+      expectedAmountSats: 210,
     });
     expect(result).toEqual(paidResult());
   });

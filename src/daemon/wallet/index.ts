@@ -497,6 +497,9 @@ export async function createWalletAdapter(
               ...(options?.maxFee !== undefined
                 ? { maxFee: options.maxFee }
                 : {}),
+              ...(options?.expectedAmountSats !== undefined
+                ? { expectedAmountSats: options.expectedAmountSats }
+                : {}),
             });
           },
         }

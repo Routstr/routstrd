@@ -2710,6 +2710,7 @@ export async function createCocoClient(
       return sendBolt11FromMelt(coco.ops.melt, invoice, {
         mintUrl: options?.mintUrl,
         maxFee: options?.maxFee,
+        expectedAmountSats: options?.expectedAmountSats,
         defaultMintUrl: walletConfig.defaultMintUrl,
         waitForRecovery,
       });
