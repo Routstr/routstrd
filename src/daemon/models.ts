@@ -12,6 +12,7 @@ import {
   parseModelPathDocument,
   type ModelPathPolicySource,
   type ModelPathWhitelist,
+  type ImageModelCuration,
   type MintDiscovery,
   type Model,
   type ModelProviderPrice,
@@ -350,6 +351,30 @@ export function createModelService(
     return [...bestById]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([canonicalId, model]) => ({ ...model, id: canonicalId }));
+  };
+
+  /**
+   * The curated image-model recommendation list (kind 38423,
+   * `d = routstr-image-models`): recommended image-model ids, best first, and
+   * the groups that label them.
+   *
+   * The list ranks the image catalogue for clients (`routstrd image --list`
+   * and its default pick) and never restricts it: every image model an enabled
+   * provider serves stays requestable. Like the other model-list reads this is
+   * cache-only — the scheduled `refreshNostrEvents()` pass owns relay I/O and
+   * the SDK persists the accepted snapshot. A curation failure is not a
+   * catalogue failure, so an unreachable list degrades to empty and the
+   * caller falls back to price ordering.
+   */
+  const getImageModelCuration = async (
+    forceRefresh = false,
+  ): Promise<ImageModelCuration> => {
+    try {
+      return await modelManager.fetchImageModelCuration(forceRefresh);
+    } catch (error) {
+      logger.debug("Image model curation unavailable:", error);
+      return { models: [], groups: [] };
+    }
   };
 
   /**
@@ -794,6 +819,13 @@ export function createModelService(
     const routstr21ModelIds = await modelManager.fetchRoutstr21Models(true);
     console.log(`Fetched ${routstr21ModelIds.length} routstr21 model IDs from Nostr`);
 
+    // Force-refresh curated image-model recommendations from Nostr (kind 38423,
+    // `d = routstr-image-models`). A separate address from the chat catalogue.
+    const imageCuration = await modelManager.fetchImageModelCuration(true);
+    console.log(
+      `Fetched ${imageCuration.models.length} recommended image model(s) from Nostr`,
+    );
+
     // Force-refresh models from all providers
     const models = await modelManager.fetchModels(providers, true);
     console.log(`Fetched ${models.length} models from ${providers.length} providers`);
@@ -883,6 +915,7 @@ export function createModelService(
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
+    getImageModelCuration,
     getModelProviders,
     getModelPaths,
     getModelPathPolicySource,

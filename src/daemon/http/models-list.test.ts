@@ -114,3 +114,60 @@ describe("GET /models", () => {
     expect(calls).toEqual([{ catalog: "curated", forceRefresh: false }]);
   });
 });
+
+/**
+ * `routstrd image --list` reads one response: the image catalogue plus the
+ * curated recommendation list that ranks it. The curation is optional metadata
+ * on the same payload, never a condition for answering `/models`.
+ */
+describe("GET /models image curation", () => {
+  const catalog = [{ id: "best-image-model" }, { id: "cheaper-image-model" }];
+  const curation = {
+    models: ["best-image-model"],
+    groups: [{ name: "Best", models: ["best-image-model"] }],
+  };
+
+  function makeDeps(options: {
+    withAvailable?: boolean;
+    withCuration?: boolean;
+  } = {}) {
+    const curationCalls: Array<boolean | undefined> = [];
+    const deps: Record<string, unknown> = {
+      store: { getState: () => ({}) },
+      getRoutstr21Models: async () => [],
+    };
+    if (options.withAvailable !== false) {
+      deps.getAvailableModels = async () => catalog;
+    }
+    if (options.withCuration !== false) {
+      deps.getImageModelCuration = async (forceRefresh?: boolean) => {
+        curationCalls.push(forceRefresh);
+        return curation;
+      };
+    }
+    return { handler: createDaemonRequestHandler(deps as any), curationCalls };
+  }
+
+  it("rides along with the full catalog and forwards the refresh flag", async () => {
+    const { handler, curationCalls } = makeDeps();
+
+    const res = await call(handler, "GET", "/models?all=true&refresh=true");
+
+    expect(res.status).toBe(200);
+    expect(res.json().output).toEqual({
+      models: catalog,
+      catalog: "available",
+      imageCuration: curation,
+    });
+    expect(curationCalls).toEqual([true]);
+  });
+
+  it("is omitted when the daemon has no curation source", async () => {
+    const { handler } = makeDeps({ withCuration: false });
+
+    const res = await call(handler, "GET", "/models?all=true");
+
+    expect(res.status).toBe(200);
+    expect(res.json().output).toEqual({ models: catalog, catalog: "available" });
+  });
+});

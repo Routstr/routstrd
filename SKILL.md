@@ -192,9 +192,17 @@ daemon's `/v1/models` list (the curated routstr21 set) even though they route,
 so the catalogue here is `GET /models?all=true` — the same provider inventory
 `routstrd models --all` prints.
 
+The same response carries the curated `imageCuration` recommendation list
+(kind 38423, `d = routstr-image-models`). It ranks the catalogue: `--list`
+prints recommended models first, in the curation's order with their group
+label, then the rest by price, and a bare prompt calls the first recommended
+text-to-image model that is served (cheapest when no curation is available).
+It never restricts anything — every image model in the inventory stays
+callable with `--model`.
+
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m, --model <id>` | cheapest prompt-only model | Image model to call |
+| `-m, --model <id>` | first recommended prompt-only model, else cheapest | Image model to call |
 | `-n, --count <number>` | 1 | Images to generate (max 10; `n` is sent only above 1) |
 | `-s, --size <spec>` | model default | `1024x1024` (pixels) or `1K`/`2K`/`4K` (tier); always sent as `size` |
 | `-r, --ratio <ratio>` | model default | Aspect ratio such as `16:9`, sent as `aspect_ratio` |
@@ -993,6 +1001,7 @@ Config file: `~/.routstrd/config.json`
 | `relays` | string[] | — | Nostr relays to use for discovery |
 | `routstrPubkey` | string | — | Override the Routstr announcement pubkey |
 | `routstrModelsPubkey` | string | — | Override the routstr21 models pubkey |
+| `routstrImageModelsPubkey` | string | — | Override the curated image-model list pubkey (kind 38423, `routstr-image-models`) |
 | `nwc` | object | — | NWC settings (`mode`, `connectionString`, `autoRefill`) |
 | `autoRefresh` | object | `{ enabled: true }` | Scheduled refresh job settings (`enabled`, `intervalMs`) |
 | `requestResponseLogging` | object | — | Request/response log sink settings |

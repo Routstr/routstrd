@@ -9,6 +9,7 @@ import {
   formatImageModelList,
   formatSats,
   imageModels,
+  imageModelRecommendations,
   isImageGenerationModel,
   isStdoutOutput,
   MAX_IMAGE_BYTES,
@@ -21,9 +22,11 @@ import {
   selectDefaultImageModel,
   sizeWarnings,
   sniffImageFormat,
+  sortImageModelsByRecommendation,
   strippableFields,
   withFormatExtension,
   type ImageModel,
+  type ImageModelCuration,
 } from "./image-cli";
 
 function model(partial: Partial<ImageModel> & { id: string }): ImageModel {
@@ -197,6 +200,131 @@ describe("selectDefaultImageModel", () => {
         model({ id: "chat", architecture: { output_modalities: ["text"] } }),
       ]),
     ).toBeUndefined();
+  });
+});
+
+describe("image model recommendations", () => {
+  const curation: ImageModelCuration = {
+    models: ["best", "value"],
+    groups: [
+      { name: "Best", models: ["best"] },
+      { name: "Best value", models: ["value"] },
+    ],
+  };
+
+  test("ranks recommended models in the document's order and labels them", () => {
+    expect([...imageModelRecommendations(curation)]).toEqual([
+      ["best", { rank: 0, group: "Best" }],
+      ["value", { rank: 1, group: "Best value" }],
+    ]);
+  });
+
+  test("labels with the first group naming a model and appends group-only ids", () => {
+    const ranked = imageModelRecommendations({
+      models: ["best"],
+      groups: [
+        { name: "Best", models: ["best"] },
+        { name: "Also best", models: ["best", "extra"] },
+      ],
+    });
+    expect(ranked.get("best")).toEqual({ rank: 0, group: "Best" });
+    expect(ranked.get("extra")).toEqual({ rank: 1, group: "Also best" });
+  });
+
+  test("ignores malformed entries and an absent curation", () => {
+    expect(imageModelRecommendations(undefined).size).toBe(0);
+    const ranked = imageModelRecommendations({
+      models: ["a", "", 7 as unknown as string, "a"],
+      groups: [
+        { name: " ", models: ["b"] },
+        { name: "G", models: ["a", null as unknown as string] },
+      ],
+    });
+    expect([...ranked]).toEqual([["a", { rank: 0, group: "G" }]]);
+  });
+
+  test("sorts recommended models first, then the rest cheapest first", () => {
+    const sorted = sortImageModelsByRecommendation(
+      [
+        model({ id: "cheap-unlisted", sats_pricing: { image_output: 1 } }),
+        model({ id: "value", sats_pricing: { image_output: 90 } }),
+        model({ id: "best", sats_pricing: { image_output: 200 } }),
+        model({ id: "mid-unlisted", sats_pricing: { image_output: 40 } }),
+      ],
+      curation,
+    );
+    expect(sorted.map((entry) => entry.id)).toEqual([
+      "best",
+      "value",
+      "cheap-unlisted",
+      "mid-unlisted",
+    ]);
+  });
+
+  test("keeps price ordering when no curation is available", () => {
+    const sorted = sortImageModelsByRecommendation([
+      model({ id: "expensive", sats_pricing: { image_output: 90 } }),
+      model({ id: "cheap", sats_pricing: { image_output: 10 } }),
+    ]);
+    expect(sorted.map((entry) => entry.id)).toEqual(["cheap", "expensive"]);
+  });
+
+  test("the default pick is the first recommended prompt-only model that is served", () => {
+    const chosen = selectDefaultImageModel(
+      [
+        model({ id: "cheap-unlisted", sats_pricing: { image_output: 1 } }),
+        model({ id: "value", sats_pricing: { image_output: 90 } }),
+        model({ id: "best", sats_pricing: { image_output: 200 } }),
+      ],
+      curation,
+    );
+    expect(chosen?.id).toBe("best");
+  });
+
+  test("the default pick skips a recommended model that needs a reference image", () => {
+    const chosen = selectDefaultImageModel(
+      [
+        model({
+          id: "best",
+          architecture: {
+            input_modalities: ["text", "image"],
+            output_modalities: ["image"],
+          },
+        }),
+        model({ id: "value", sats_pricing: { image_output: 90 } }),
+      ],
+      curation,
+    );
+    expect(chosen?.id).toBe("value");
+  });
+
+  test("the default pick falls back to cheapest when no recommended id is served", () => {
+    const chosen = selectDefaultImageModel(
+      [
+        model({ id: "cheap-unlisted", sats_pricing: { image_output: 1 } }),
+        model({ id: "mid-unlisted", sats_pricing: { image_output: 40 } }),
+      ],
+      curation,
+    );
+    expect(chosen?.id).toBe("cheap-unlisted");
+  });
+
+  test("lists recommended models first with their group label", () => {
+    const lines = formatImageModelList(
+      [
+        model({ id: "cheap-unlisted", sats_pricing: { image_output: 1 } }),
+        model({ id: "best", sats_pricing: { image_output: 200 } }),
+        model({ id: "value", sats_pricing: { image_output: 90 } }),
+      ],
+      curation,
+    );
+    expect(lines[1]).toContain("GROUP");
+    expect(lines[2]).toContain("best");
+    expect(lines[2]).toContain("Best");
+    expect(lines[3]).toContain("value");
+    expect(lines[3]).toContain("Best value");
+    expect(lines[4]).toContain("cheap-unlisted");
+    expect(lines[4]).toContain("-");
   });
 });
 

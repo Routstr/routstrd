@@ -1562,3 +1562,48 @@ describe("model-path display agrees with installed SDK routing", () => {
     }
   });
 });
+
+/**
+ * The curated image-model recommendation list is optional metadata on a
+ * catalogue read: an unreachable curation must never fail `GET /models`, and a
+ * successful one is passed through unchanged (order is the ranking).
+ */
+describe("createModelService.getImageModelCuration", () => {
+  const emptyStore = { getState: () => ({}) } as unknown as SdkStore;
+
+  it("returns the SDK snapshot in the published order", async () => {
+    const curation = {
+      models: ["best-image-model", "cheaper-image-model"],
+      groups: [{ name: "Best", models: ["best-image-model"] }],
+    };
+    const calls: boolean[] = [];
+    const service = createModelService(
+      {
+        fetchImageModelCuration: async (forceRefresh: boolean) => {
+          calls.push(forceRefresh);
+          return curation;
+        },
+      } as never,
+      {} as never,
+      emptyStore,
+    );
+
+    expect(await service.getImageModelCuration()).toEqual(curation);
+    expect(await service.getImageModelCuration(true)).toEqual(curation);
+    expect(calls).toEqual([false, true]);
+  });
+
+  it("degrades to an empty list when the fetch throws", async () => {
+    const service = createModelService(
+      {
+        fetchImageModelCuration: async () => {
+          throw new Error("relays unreachable");
+        },
+      } as never,
+      {} as never,
+      emptyStore,
+    );
+
+    expect(await service.getImageModelCuration()).toEqual({ models: [], groups: [] });
+  });
+});
