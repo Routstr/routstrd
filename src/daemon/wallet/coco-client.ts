@@ -22,6 +22,7 @@ import type {
   Plugin as CocoPlugin,
 } from "@cashu/coco-core";
 import { SqliteRepositories } from "@cashu/coco-sqlite-bun";
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { Database } from "bun:sqlite";
 import { NPCPlugin, type PluginApi as NpcPluginApi } from "coco-cashu-plugin-npc";
 import { privateKeyFromSeedWords } from "nostr-tools/nip06";
@@ -109,6 +110,32 @@ import {
 } from "./offline-send";
 
 export { DEFAULT_MINT_URL, DEFAULT_TRUSTED_MINT_URLS } from "./trusted-mints";
+
+/**
+ * A Cashu token can arrive from a mint the wallet has never trusted: a
+ * provider refund, a parked receive token, a peer's payment. Coco refuses an
+ * untrusted mint outright, which leaves the token received-nowhere forever.
+ * Trust the mint named by the token first (fetching its info and keysets), so
+ * receiving is the same one-step operation as with a known mint.
+ *
+ * Malformed tokens are left to `ops.receive.prepare` so the caller keeps its
+ * canonical "invalid token" error. A mint that cannot be fetched propagates
+ * its own error (MintFetchError), which callers treat as retryable.
+ */
+async function trustMintForIncomingToken(
+  manager: Pick<Manager, "mint">,
+  token: string,
+): Promise<void> {
+  let mintUrl: string;
+  try {
+    mintUrl = normalizeMintUrl(getTokenMetadata(token).mint);
+  } catch {
+    return;
+  }
+  if (!mintUrl || (await manager.mint.isTrustedMint(mintUrl))) return;
+  logger.info("Trusting mint for incoming Cashu token", { mintUrl });
+  await manager.mint.addMint(mintUrl, { trusted: true });
+}
 
 const NPC_DEFAULT_BASE_URL = "https://npubx.cash";
 // NPC's websocket push is best-effort: the connection can drop without the
@@ -2465,6 +2492,7 @@ export async function createCocoClient(
       let preparedOperationId: string | undefined;
       try {
         await waitForRecovery();
+        await trustMintForIncomingToken(coco, token);
         const prepared = await coco.ops.receive.prepare({ token });
         preparedOperationId = prepared.id;
         updateReceiveToken(database, reservation.tokenHash, {

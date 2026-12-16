@@ -710,7 +710,10 @@ and `https://mint.cubabitcoin.org`. `https://mint.minibits.cash/Bitcoin` is the
 default mint, and the default is used when a wallet command does not include
 `--mint-url`. An existing wallet keeps whatever default it already has; the
 shipped mints are only added as trusted, never as the default. Use
-`routstrd wallet mints add <url>` to trust another mint.
+`routstrd wallet mints add <url>` to trust another mint. Receiving a Cashu
+token from a mint that is not trusted yet trusts that mint automatically
+(fetching its info and keysets) so the token is received in one step; a mint
+that cannot be fetched is left untrusted and the token stays receiveable.
 
 ### `routstrd send <target>` / `routstrd receive <value>`
 
@@ -757,7 +760,8 @@ Clear stuck pending/in-flight wallet operations.
 
 ### `routstrd wallet receive cashu <token>`
 
-Receive funds via a Cashu token.
+Receive funds via a Cashu token. If the token's mint is not yet trusted, it is
+added as trusted first.
 
 ### `routstrd wallet receive bolt11 <amount>`
 
