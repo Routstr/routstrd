@@ -269,6 +269,18 @@ function satsPerMillion(perToken: number): string {
   return (perToken * 1_000_000).toFixed(2);
 }
 
+/** `1–3`, or `1, 3` for non-contiguous candidate ranks. */
+function compressRanks(ranks: number[]): string {
+  const parts: string[] = [];
+  for (let i = 0; i < ranks.length; ) {
+    let j = i;
+    while (j + 1 < ranks.length && ranks[j + 1] === ranks[j]! + 1) j++;
+    parts.push(j > i ? `${ranks[i]}–${ranks[j]}` : String(ranks[i]));
+    i = j + 1;
+  }
+  return parts.join(", ");
+}
+
 /** `openrouter.ai/api/v1 [deepseek]`, or the raw URL when unparseable. */
 function upstreamLabel(route: ModelPathRoute): string {
   let label = route.upstream;
@@ -388,28 +400,68 @@ export function formatModelPaths(output: ModelPathsOutput): string {
     if (!output.candidates.length) lines.push(`  ${empty[output.candidateStatus ?? "no-eligible-routes"]}`);
     else {
       const safeText = (value: string) => value.replace(/[\x00-\x1f\x7f-\x9f]/g, " ");
-      const rows = output.candidates.map(({ baseUrl, route }) => {
+      // One row per upstream route: the same route advertised by several nodes
+      // collapses into a single row, with each candidate's cost and node kept
+      // pairwise in candidate order. The # cell keeps the original SDK
+      // candidate ranks so the collapsed table still reads in ranking order.
+      const groups = new Map<string, {
+        route: string;
+        ranks: number[];
+        costs: string[];
+        nodes: string[];
+      }>();
+      output.candidates.forEach(({ baseUrl, route }, index) => {
         let node = "unknown node";
         try {
           const url = new URL(baseUrl);
-          node = `${url.protocol}//${url.host}${url.pathname}`;
+          // Match the upstream-route style: host (+ path/port when present),
+          // no scheme and no trailing slash.
+          node = `${url.host}${url.pathname}`.replace(/\/+$/, "");
         } catch { /* Never print malformed URLs or embedded credentials. */ }
-        return {
-          route: safeText(upstreamLabel(route)), node: safeText(node),
-          cost: typeof route.cost === "number" && Number.isFinite(route.cost) ? route.cost.toFixed(2) : "-",
-        };
+        const routeLabel = safeText(upstreamLabel(route));
+        const nodeLabel = safeText(node);
+        const cost =
+          typeof route.cost === "number" && Number.isFinite(route.cost)
+            ? route.cost.toFixed(2)
+            : "-";
+        // The model-id part keeps distinct variant spellings apart even when
+        // their display labels match.
+        const key = `${routeLabel}\0${route.modelId ?? ""}`;
+        const existing = groups.get(key);
+        if (existing) {
+          existing.ranks.push(index + 1);
+          existing.costs.push(cost);
+          existing.nodes.push(nodeLabel);
+        } else {
+          groups.set(key, {
+            route: routeLabel,
+            ranks: [index + 1],
+            costs: [cost],
+            nodes: [nodeLabel],
+          });
+        }
       });
+      const rows = [...groups.values()].map((group) => ({
+        rank: compressRanks(group.ranks),
+        route: group.route,
+        cost: group.costs.join(" / "),
+        nodes: group.nodes.join(", "),
+      }));
+      const rankWidth = Math.max("#".length, ...rows.map(row => row.rank.length));
       const routeWidth = Math.max("upstream route".length, ...rows.map(row => row.route.length));
       const costWidth = Math.max("cost".length, ...rows.map(row => row.cost.length));
-      const rankWidth = String(rows.length).length;
-      lines.push(`  ${"#".padStart(rankWidth)}  ${"upstream route".padEnd(routeWidth)}  ${"cost".padStart(costWidth)}  proxy node`);
-      rows.forEach((row, index) => {
-        lines.push(`  ${String(index + 1).padStart(rankWidth)}  ${row.route.padEnd(routeWidth)}  ${row.cost.padStart(costWidth)}  (${row.node})`);
+      lines.push(`  ${"#".padStart(rankWidth)}  ${"upstream route".padEnd(routeWidth)}  ${"cost".padStart(costWidth)}  proxy nodes`);
+      rows.forEach((row) => {
+        lines.push(`  ${row.rank.padStart(rankWidth)}  ${row.route.padEnd(routeWidth)}  ${row.cost.padStart(costWidth)}  ${row.nodes}`);
       });
     }
-    lines.push("  Cost: sats per warm request (100k input, 90% cache hit; 2k output). SDK candidate order.",
-      "  Wallet eligibility/failure scope may skip routes; exhaustion falls back unpinned. Overrides excluded.",
-      "  Use --all for full advertised inventory.");
+    lines.push(
+      "  Cost: sats per warm request (100k input, 90% cache hit; 2k output). SDK candidate order.",
+      "  Repeated routes collapse into one row; # keeps the SDK candidate ranks and",
+      "  the costs/nodes columns stay aligned pairwise per node. Wallet eligibility/failure",
+      "  scope may skip routes; exhaustion falls back unpinned. Overrides excluded.",
+      "  Use --all for full advertised inventory.",
+    );
     return lines.join("\n");
   }
   const routeCount = output.nodes.reduce((sum, node) => sum + node.routes.length, 0);
