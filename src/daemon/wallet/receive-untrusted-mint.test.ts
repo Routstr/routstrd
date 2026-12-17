@@ -14,6 +14,7 @@ import { join } from "node:path";
 import {
   createCocoClient,
   DEFAULT_TRUSTED_MINT_URLS,
+  isAutoTrustableMintUrl,
 } from "./coco-client";
 import { FakeMint } from "./testing/fake-mint";
 
@@ -36,7 +37,7 @@ function startFakeMint(): FakeMint {
   return mint;
 }
 
-async function bootWallet() {
+async function bootWallet(options: { allowLoopbackMintAutoTrust?: boolean } = {}) {
   const walletDir = join(makeTempDir(), "wallet");
   mkdirSync(walletDir, { recursive: true });
   writeFileSync(
@@ -53,6 +54,8 @@ async function bootWallet() {
     legacySocketPath: join(walletDir, "legacy-cocod.sock"),
     legacyPidPath: join(walletDir, "legacy-cocod.pid"),
     enableNpc: false,
+    // The fake mint listens on 127.0.0.1; the daemon never sets this.
+    allowLoopbackMintAutoTrust: options.allowLoopbackMintAutoTrust ?? true,
   });
   return { client, walletDir };
 }
@@ -169,13 +172,34 @@ describe("receiving a token from an untrusted mint", () => {
     }
   });
 
-  it("refuses to auto-trust a mint URL outside the public-HTTPS policy", async () => {
-    const { client } = await bootWallet();
+  it("refuses local and private mint URLs for auto-trust", async () => {
+    // Public http(s) URLs stay auto-trustable; only local/private hosts are
+    // refused. Loopback is permitted solely behind the test/dev hook.
+    expect(isAutoTrustableMintUrl("http://mint.example.com")).toBe(true);
+    expect(isAutoTrustableMintUrl("https://mint.example.com/Bitcoin")).toBe(true);
+    expect(isAutoTrustableMintUrl("https://127.0.0.1:3338")).toBe(false);
+    expect(isAutoTrustableMintUrl("http://localhost:3338")).toBe(false);
+    expect(
+      isAutoTrustableMintUrl("http://127.0.0.1:3338", { allowLoopback: true }),
+    ).toBe(true);
+    expect(
+      isAutoTrustableMintUrl("https://192.168.1.50", { allowLoopback: true }),
+    ).toBe(false);
+    expect(isAutoTrustableMintUrl("http://10.0.0.5:3338")).toBe(false);
+    expect(isAutoTrustableMintUrl("http://169.254.169.254")).toBe(false);
+    expect(isAutoTrustableMintUrl("http://[fe80::1]:3338")).toBe(false);
+    expect(isAutoTrustableMintUrl("http://mint.local:3338")).toBe(false);
+    expect(isAutoTrustableMintUrl("http://mint:3338")).toBe(false);
+    expect(isAutoTrustableMintUrl("ftp://mint.example")).toBe(false);
+    expect(isAutoTrustableMintUrl("https://user:pass@mint.example")).toBe(false);
+
+    const { client } = await bootWallet({ allowLoopbackMintAutoTrust: false });
     try {
       await waitForWalletUnlocked(client);
       for (const mintUrl of [
         "http://192.168.1.50:3338",
         "https://169.254.169.254",
+        "http://127.0.0.1:9",
         "ftp://mint.example",
       ]) {
         const token = getEncodedToken({

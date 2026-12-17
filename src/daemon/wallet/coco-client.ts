@@ -128,6 +128,23 @@ function parseIpv4Octets(host: string): [number, number, number, number] | null 
   return octets as [number, number, number, number];
 }
 
+export interface AutoTrustMintPolicyOptions {
+  /**
+   * Test/dev hook: permit loopback mint hosts (e.g. an in-process fake mint).
+   * Never enabled by the daemon.
+   */
+  allowLoopback?: boolean;
+}
+
+const LOCAL_HOSTNAME_SUFFIXES = [
+  ".localhost",
+  ".local",
+  ".internal",
+  ".lan",
+  ".home",
+  ".home.arpa",
+];
+
 function isLoopbackMintHost(host: string): boolean {
   if (host === "localhost" || host.endsWith(".localhost")) return true;
   if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
@@ -136,34 +153,45 @@ function isLoopbackMintHost(host: string): boolean {
 }
 
 /**
- * IP literals that name a private, link-local, unspecified or metadata host.
- * Hostnames are not resolved (no DNS lookup), so a public-looking name that
- * resolves to a private address is not caught syntactically.
+ * IP literals and local names that point at this machine or a private
+ * network: loopback, private, link-local/metadata, CGNAT, ULA,
+ * unspecified/reserved. Hostnames are not resolved (no DNS lookup), so a
+ * public-looking name that resolves to a private address is not caught
+ * syntactically; common local suffixes and single-label names are refused.
  */
-function isNonPublicIpHost(host: string): boolean {
-  if (isLoopbackMintHost(host)) return false;
+function isLocalOrPrivateMintHost(host: string): boolean {
+  if (isLoopbackMintHost(host)) return true;
+  if (LOCAL_HOSTNAME_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
   if (host === "::" || host === "0:0:0:0:0:0:0:0") return true;
   if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // fe80::/10 link-local
   if (/^f[cd][0-9a-f]{2}:/.test(host)) return true; // fc00::/7 unique local
   const octets = parseIpv4Octets(host);
-  if (!octets) return false;
-  const [a, b] = octets;
-  if (a === 0 || a === 10 || a === 127) return true;
-  if (a === 169 && b === 254) return true; // link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-  if (a >= 224) return true; // multicast / reserved
-  return false;
+  if (octets) {
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  // An IPv6 literal always contains a colon; anything else without a dot is a
+  // single-label name that resolves through local search domains.
+  if (host.includes(":")) return false;
+  return !host.includes(".");
 }
 
 /**
  * A mint named by an incoming token is untrusted input (a provider refund, a
- * parked token, a peer's payment), so auto-trust only accepts a URL that
- * cannot point at a private service: public HTTPS, or HTTP only on loopback
- * for local mints. Manual `wallet mints add` stays unrestricted.
+ * parked token, a peer's payment), so auto-trust refuses hosts that point at
+ * this machine or a private network. Public HTTP and HTTPS mint URLs are
+ * accepted. Manual `wallet mints add` stays unrestricted.
  */
-function isAutoTrustableMintUrl(mintUrl: string): boolean {
+export function isAutoTrustableMintUrl(
+  mintUrl: string,
+  options: AutoTrustMintPolicyOptions = {},
+): boolean {
   let url: URL;
   try {
     url = new URL(mintUrl);
@@ -171,12 +199,10 @@ function isAutoTrustableMintUrl(mintUrl: string): boolean {
     return false;
   }
   if (url.username || url.password) return false;
+  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (isLoopbackMintHost(host)) {
-    return url.protocol === "https:" || url.protocol === "http:";
-  }
-  if (url.protocol !== "https:") return false;
-  return !isNonPublicIpHost(host);
+  if (isLoopbackMintHost(host)) return options.allowLoopback === true;
+  return !isLocalOrPrivateMintHost(host);
 }
 
 function incomingMintUrlForToken(token: string): string | undefined {
@@ -238,14 +264,15 @@ function toRetryableMintFetchError(mintUrl: string, cause: unknown): Error {
 async function trustMintForIncomingToken(
   manager: Pick<Manager, "mint">,
   mintUrl: string,
+  options: AutoTrustMintPolicyOptions = {},
 ): Promise<string | undefined> {
   const previous = incomingMintTrustWork.get(mintUrl);
   let didTrust = false;
   const work = (async (): Promise<void> => {
     await previous?.catch(() => {});
     if (await manager.mint.isTrustedMint(mintUrl)) return;
-    if (!isAutoTrustableMintUrl(mintUrl)) {
-      logger.warn("Refusing to auto-trust mint for incoming Cashu token", { mintUrl });
+    if (!isAutoTrustableMintUrl(mintUrl, options)) {
+      logger.warn("Refusing to auto-trust local or private mint for incoming Cashu token", { mintUrl });
       return;
     }
     logger.info("Trusting mint for incoming Cashu token", { mintUrl });
@@ -904,6 +931,11 @@ export async function reopenFailedMintOperation(
 export interface CreateCocoClientOptions {
   /** Per-operation startup receive observation budget; does not cancel the refresh. */
   startupReceiveTimeoutMs?: number;
+  /**
+   * Test/dev hook: allow auto-trusting loopback mint URLs (in-process fake
+   * mints). The daemon never enables this.
+   */
+  allowLoopbackMintAutoTrust?: boolean;
   /** Override the canonical wallet data directory. */
   walletDir?: string;
   /** Deprecated alias retained for existing callers during migration. */
@@ -2120,6 +2152,9 @@ export async function createCocoClient(
   options: CreateCocoClientOptions = {},
 ): Promise<WalletClient> {
   const configDir = options.walletDir || options.configDir || defaultWalletDir();
+  const autoTrustPolicy: AutoTrustMintPolicyOptions = {
+    allowLoopback: options.allowLoopbackMintAutoTrust === true,
+  };
   const configFile = join(configDir, "config.json");
   const dbPath = join(configDir, "coco.db");
   const walletPidFile =
@@ -2646,7 +2681,11 @@ export async function createCocoClient(
       try {
         await waitForRecovery();
         if (incomingMintUrl) {
-          newlyTrustedMintUrl = await trustMintForIncomingToken(coco, incomingMintUrl);
+          newlyTrustedMintUrl = await trustMintForIncomingToken(
+            coco,
+            incomingMintUrl,
+            autoTrustPolicy,
+          );
         }
         const prepared = await coco.ops.receive.prepare({ token });
         preparedOperationId = prepared.id;
