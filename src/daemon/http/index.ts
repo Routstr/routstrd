@@ -3238,6 +3238,14 @@ export function createDaemonRequestHandler(deps: {
         return;
       }
 
+      if (appraisalFailed && error.code.startsWith("ENCLAVA_PROOF_")) {
+        sendJson(res, 502, {
+          error: "Could not obtain a usable TEE proof; no inference was sent on this attempt.",
+          error_type: "tee_proof_failed",
+          code: error.code,
+        });
+        return;
+      }
       if (appraisalFailed) {
         sendJson(res, 502, {
           error: "TEE appraisal failed; this request sent nothing on the failed provider operation.",

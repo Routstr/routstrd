@@ -44,6 +44,16 @@ describe("lifecycle logs rendering", () => {
     const t = trace(); t.request.startedAt = Number.NaN;
     expect(formatRequestSummary(t)).toStartWith("--:--:--  alice - ");
   });
+  test("distinguishes proof retrieval from other TEE failures in both log formats", () => {
+    const t = trace();
+    t.attempts.forEach((a, i) => {
+      delete a.httpStatus;
+      a.failurePhase = "attestation";
+      a.errorCode = ["ENCLAVA_PROOF_TIMEOUT", "ENCLAVA_PROOF_HTTP_TRANSIENT", "ENCLAVA_CHANNEL_UNVERIFIED"][i];
+    });
+    expect(formatRequestSummary(t)).toContain(" - TEE-PROOF-TIMEOUT - TEE-PROOF-HTTP - TEE - ");
+    expect(formatRequestVerbose(t)).toContain("status=TEE-PROOF-TIMEOUT");
+  });
   test("network failures have NET, cancellation and active calls have explicit labels", () => {
     const t = trace(); t.attempts.forEach(a => delete a.httpStatus);
     t.attempts[1]!.outcome = "aborted"; t.attempts[2]!.outcome = "in_progress";

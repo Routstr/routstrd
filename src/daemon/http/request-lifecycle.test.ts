@@ -645,6 +645,27 @@ describe("one client carries identity and routing (D3)", () => {
     } finally { await closeUpstream(); }
   });
 
+  it("retains a proof timeout through SDK routing, lifecycle redaction and the HTTP response", async () => {
+    const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: (base) => ({ mode: "required", transport: {
+        ...stubTransport(new URL(base).origin, () => async () => {
+          throw new EnclavaProviderPrewriteError("ENCLAVA_PROOF_TIMEOUT", "internal details");
+        }),
+        assertReady: async () => {},
+      } }),
+    });
+    try {
+      const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
+      expect(response.status).toBe(502);
+      const body = await response.json();
+      expect(body).toMatchObject({ error_type: "tee_proof_failed", code: "ENCLAVA_PROOF_TIMEOUT" });
+      const trace = await driver.getTrace(response.headers.get("x-routstr-sdk-request-id")!);
+      expect(trace?.attempts[0]).toMatchObject({ failurePhase: "attestation", errorCode: "ENCLAVA_PROOF_TIMEOUT" });
+      expect(JSON.stringify({ body, trace })).not.toContain("internal details");
+      expect(upstreamRequests).toEqual([]);
+    } finally { await closeUpstream(); }
+  });
+
   it("refuses a forced unpinned provider with 409 before any upstream fetch", async () => {
     const fetch = vi.fn(() => { throw new Error("no provider fetch expected"); });
     const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
