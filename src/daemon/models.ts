@@ -821,7 +821,9 @@ export function createModelService(
 
     // Force-refresh curated image-model recommendations from Nostr (kind 38423,
     // `d = routstr-image-models`). A separate address from the chat catalogue.
-    const imageCuration = await modelManager.fetchImageModelCuration(true);
+    // Read through the degrading wrapper: curation is optional metadata, so a
+    // failure must not abort the rest of the refresh.
+    const imageCuration = await getImageModelCuration(true);
     console.log(
       `Fetched ${imageCuration.models.length} recommended image model(s) from Nostr`,
     );

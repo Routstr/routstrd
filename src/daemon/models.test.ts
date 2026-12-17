@@ -1606,4 +1606,36 @@ describe("createModelService.getImageModelCuration", () => {
 
     expect(await service.getImageModelCuration()).toEqual({ models: [], groups: [] });
   });
+
+  it("keeps refreshing providers when the curation fetch throws", async () => {
+    const providers = ["https://provider.example"];
+    const calls: string[] = [];
+    const updates: { baseUrls?: string[]; disabled?: string[] } = {};
+    const store = {
+      getState: () => ({
+        disabledProviders: [],
+        setBaseUrlsList: (urls: string[]) => { updates.baseUrls = urls; },
+        setDisabledProviders: (urls: string[]) => { updates.disabled = urls; },
+      }),
+    } as unknown as SdkStore;
+    const service = createModelService(
+      {
+        bootstrapProviders: async () => { calls.push("providers"); return providers; },
+        fetchRoutstr21Models: async () => { calls.push("routstr21"); return []; },
+        fetchImageModelCuration: async () => {
+          calls.push("curation");
+          throw new Error("relays unreachable");
+        },
+        fetchModels: async () => { calls.push("models"); return []; },
+        syncReviewedProvidersFromNostr: async () => { calls.push("reviews"); return null; },
+      } as never,
+      {} as never,
+      store,
+    );
+
+    await service.refreshProvidersAndModels();
+
+    expect(calls).toEqual(["providers", "routstr21", "curation", "models", "reviews"]);
+    expect(updates.baseUrls).toEqual(providers);
+  });
 });
