@@ -6,6 +6,7 @@
  * info and keysets) and then completes the receive normally.
  */
 import { afterEach, describe, expect, it } from "bun:test";
+import { Database } from "bun:sqlite";
 import { Amount, getEncodedToken } from "@cashu/cashu-ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -69,9 +70,9 @@ async function waitForWalletUnlocked(
   throw new Error("Timed out waiting for wallet recovery to complete");
 }
 
-function tokenFrom(mint: FakeMint, amount = 8): string {
+function tokenFrom(mint: FakeMint, amount = 8, mintUrl = mint.url): string {
   return getEncodedToken({
-    mint: mint.url,
+    mint: mintUrl,
     unit: "sat",
     proofs: [
       {
@@ -119,6 +120,23 @@ describe("receiving a token from an untrusted mint", () => {
     }
   });
 
+  it("does not refetch the mint info when the mint is already trusted", async () => {
+    const mint = startFakeMint();
+    const { client } = await bootWallet();
+    try {
+      await waitForWalletUnlocked(client);
+      await client.addMint(mint.url);
+      const infoRequestsAfterAdd = mint.infoRequests;
+
+      const token = tokenFrom(mint, 8);
+      expect(await client.receiveCashu(token)).toBe("Token received successfully");
+      expect(mint.infoRequests).toBe(infoRequestsAfterAdd);
+      expect(mint.swaps).toHaveLength(1);
+    } finally {
+      await client.dispose?.();
+    }
+  });
+
   it("rejects without trusting when the mint cannot be fetched", async () => {
     const { client } = await bootWallet();
     try {
@@ -137,11 +155,104 @@ describe("receiving a token from an untrusted mint", () => {
         ],
       });
 
-      await expect(client.receiveCashu(token)).rejects.toThrow(/fetch/i);
+      // The message must carry the exact substring callers classify as
+      // retryable (routstr-sdk checks `includes("Failed to fetch mint")`).
+      await expect(client.receiveCashu(token)).rejects.toThrow(/Failed to fetch mint/);
 
       // The failed fetch must not leave the mint trusted, and the token must
-      // remain receiveable rather than being permanently reserved.
+      // remain receivable: a retry must fail on the fetch again, not on a
+      // stuck reservation.
       expect(await client.listMints()).not.toContain(unreachable);
+      await expect(client.receiveCashu(token)).rejects.toThrow(/Failed to fetch mint/);
+    } finally {
+      await client.dispose?.();
+    }
+  });
+
+  it("refuses to auto-trust a mint URL outside the public-HTTPS policy", async () => {
+    const { client } = await bootWallet();
+    try {
+      await waitForWalletUnlocked(client);
+      for (const mintUrl of [
+        "http://192.168.1.50:3338",
+        "https://169.254.169.254",
+        "ftp://mint.example",
+      ]) {
+        const token = getEncodedToken({
+          mint: mintUrl,
+          unit: "sat",
+          proofs: [
+            {
+              id: "009a1f293253e41e",
+              amount: Amount.from(8),
+              secret: `policy-secret-${mintUrl}`,
+              C: `02${"33".repeat(32)}`,
+            },
+          ],
+        });
+        await expect(client.receiveCashu(token)).rejects.toThrow(/is not trusted/);
+        expect(await client.listMints()).not.toContain(mintUrl);
+      }
+    } finally {
+      await client.dispose?.();
+    }
+  });
+
+  it("keeps an already-inspected untrusted mint untrusted when its refresh fails", async () => {
+    const mint = startFakeMint();
+    const mintUrl = mint.url;
+    const { client, walletDir } = await bootWallet();
+    try {
+      await waitForWalletUnlocked(client);
+      // getMintInfo persists the mint as untrusted.
+      await client.getMintInfo(mintUrl);
+      expect(await client.listMints()).not.toContain(mintUrl);
+
+      mint.stop();
+      // Age the row past coco's 300s refresh TTL so addMint must fetch.
+      const database = new Database(join(walletDir, "coco.db"));
+      try {
+        database
+          .query("UPDATE coco_cashu_mints SET updatedAt = 0 WHERE mintUrl = ?")
+          .run(mintUrl);
+      } finally {
+        database.close();
+      }
+
+      const token = tokenFrom(mint, 8, mintUrl);
+      await expect(client.receiveCashu(token)).rejects.toThrow(/Failed to fetch mint/);
+      expect(await client.listMints()).not.toContain(mintUrl);
+    } finally {
+      await client.dispose?.();
+    }
+  });
+
+  it("untrusts a mint it auto-trusted when the token cannot be prepared", async () => {
+    const mint = startFakeMint();
+    const { client } = await bootWallet();
+    try {
+      await waitForWalletUnlocked(client);
+      const token = getEncodedToken({
+        mint: mint.url,
+        unit: "sat",
+        proofs: [],
+      });
+      await expect(client.receiveCashu(token)).rejects.toThrow(/no proofs/i);
+      expect(await client.listMints()).not.toContain(mint.url);
+    } finally {
+      await client.dispose?.();
+    }
+  });
+
+  it("leaves malformed tokens on coco's canonical invalid-token error", async () => {
+    const mint = startFakeMint();
+    const { client } = await bootWallet();
+    try {
+      await waitForWalletUnlocked(client);
+      await expect(client.receiveCashu("not-a-cashu-token")).rejects.toThrow(
+        /Invalid token/,
+      );
+      expect(await client.listMints()).not.toContain(mint.url);
     } finally {
       await client.dispose?.();
     }

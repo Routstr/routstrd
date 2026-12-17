@@ -1,10 +1,10 @@
 /**
  * In-process Cashu mint for integration tests.
  *
- * Implements just enough of NUT-01/02/04/06/07/09 to drive a real coco
+ * Implements just enough of NUT-01/02/03/04/06/07/09 to drive a real coco
  * `Manager` against real HTTP: keyset publication, bolt11 mint quotes, minting
- * blinded outputs with a real secp256k1 blind signature, NUT-09 restore and
- * NUT-07 proof states. No Lightning, no network, no NPC.
+ * blinded outputs with a real secp256k1 blind signature, NUT-03 swap, NUT-09
+ * restore and NUT-07 proof states. No Lightning, no network, no NPC.
  *
  * The signing keys and signatures are genuine (`@cashu/cashu-ts` mint-side
  * helpers), so a wallet that receives these signatures can unblind and verify
@@ -57,6 +57,8 @@ export class FakeMint {
     inputs: Array<Record<string, unknown>>;
     outputs: FakeMintRequest["outputs"];
   }> = [];
+  /** How many times GET /v1/info was requested. */
+  infoRequests = 0;
   /** Every output the mint has ever signed, keyed by B_. */
   readonly signed = new Map<string, StoredSignature>();
 
@@ -212,6 +214,7 @@ export class FakeMint {
     };
 
     if (pathname === "/v1/info") {
+      this.infoRequests += 1;
       return this.json({
         name: "fake-mint",
         version: "0.0.1",
