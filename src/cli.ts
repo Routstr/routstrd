@@ -3463,7 +3463,7 @@ npubsCmd
 program
   .command("history")
   .description("Show wallet transaction history")
-  .option("-n, --limit <number>", "Number of entries to show", "50")
+  .option("-n, --limit <number>", "Number of entries to show", "21")
   .option("--offset <number>", "Number of entries to skip", "0")
   .option(
     "-t, --type <type...>",
@@ -3482,7 +3482,7 @@ program
   }) => {
     await ensureDaemonRunning();
 
-    const limit = Math.min(parseInt(options.limit, 10) || 50, 1000);
+    const limit = Math.min(parseInt(options.limit, 10) || 21, 1000);
     const offset = parseInt(options.offset, 10) || 0;
 
     // Support both repeated flags (-t send -t mint) and comma-separated
