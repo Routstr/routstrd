@@ -711,13 +711,10 @@ default mint, and the default is used when a wallet command does not include
 `--mint-url`. An existing wallet keeps whatever default it already has; the
 shipped mints are only added as trusted, never as the default. Use
 `routstrd wallet mints add <url>` to trust another mint. Receiving a Cashu
-token from a mint that is not trusted yet trusts that mint automatically
-(fetching its info and keysets) so the token is received in one step, provided
-the mint is a public HTTP(S) URL — local, private, link-local and metadata
-hosts stay untrusted. A mint
-that cannot be fetched is left untrusted and the token stays receivable; a mint
-auto-trusted for a token that then fails to prepare is untrusted again when no
-other receive is using it.
+token automatically trusts its HTTP(S) mint unless the URL contains credentials,
+a local hostname or a private or reserved IP address. This check does not
+resolve DNS or inspect redirects. A failed mint fetch leaves the token
+retryable. If receive preparation fails, the wallet rolls back new trust.
 
 ### `routstrd send <target>` / `routstrd receive <value>`
 
@@ -764,9 +761,7 @@ Clear stuck pending/in-flight wallet operations.
 
 ### `routstrd wallet receive cashu <token>`
 
-Receive funds via a Cashu token. If the token's mint is not yet trusted, it is
-added as trusted first (public HTTP(S) mints only; local and private hosts are
-not auto-trusted).
+Receive funds via a Cashu token. Eligible mints are trusted automatically.
 
 ### `routstrd wallet receive bolt11 <amount>`
 

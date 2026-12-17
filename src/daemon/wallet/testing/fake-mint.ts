@@ -52,12 +52,7 @@ export class FakeMint {
   readonly keysetId: string;
   readonly keysByAmount: Record<string, string>;
   readonly requests: FakeMintRequest[] = [];
-  /** Every NUT-03 swap the mint has accepted, newest last. */
-  readonly swaps: Array<{
-    inputs: Array<Record<string, unknown>>;
-    outputs: FakeMintRequest["outputs"];
-  }> = [];
-  /** How many times GET /v1/info was requested. */
+  swapRequests = 0;
   infoRequests = 0;
   /** Every output the mint has ever signed, keyed by B_. */
   readonly signed = new Map<string, StoredSignature>();
@@ -323,18 +318,10 @@ export class FakeMint {
 
     if (pathname === "/v1/swap" && request.method === "POST") {
       const input = await body();
-      const inputs = (input.inputs ?? []) as Array<Record<string, unknown>>;
       const outputs = (input.outputs ?? []) as FakeMintRequest["outputs"];
-      this.swaps.push({ inputs, outputs });
-      // Inputs are not verified: these tests hand the wallet proofs from
-      // outside the mint's ledger and only need a genuine signature on the
-      // new outputs.
-      const signatures = outputs.map((output) => ({
-        amount: output.amount,
-        id: this.keysetId,
-        C_: this.signOutput(output).C_,
-      }));
-      return this.json({ signatures });
+      // Sign real outputs without validating the synthetic input proofs.
+      this.swapRequests++;
+      return this.json({ signatures: outputs.map((output) => this.signOutput(output)) });
     }
 
     if (pathname === "/v1/restore" && request.method === "POST") {

@@ -10,6 +10,7 @@ import { attachMeltOperationStates } from "./history-state";
 import { sendBolt11FromMelt } from "./send-bolt11";
 import {
   Manager,
+  MintFetchError,
   OperationInProgressError,
   getEncodedToken,
   normalizeMintUrl,
@@ -22,6 +23,7 @@ import type {
   Plugin as CocoPlugin,
 } from "@cashu/coco-core";
 import { SqliteRepositories } from "@cashu/coco-sqlite-bun";
+import { BlockList, isIP } from "node:net";
 import { getTokenMetadata } from "@cashu/cashu-ts";
 import { Database } from "bun:sqlite";
 import { NPCPlugin, type PluginApi as NpcPluginApi } from "coco-cashu-plugin-npc";
@@ -111,207 +113,38 @@ import {
 
 export { DEFAULT_MINT_URL, DEFAULT_TRUSTED_MINT_URLS } from "./trusted-mints";
 
-/**
- * A Cashu token can arrive from a mint the wallet has never trusted: a
- * provider refund, a parked receive token, a peer's payment. Coco refuses an
- * untrusted mint outright, which leaves the token received-nowhere forever.
- * Trust the mint named by the token first (fetching its info and keysets), so
- * receiving is the same one-step operation as with a known mint.
- */
-function parseIpv4Octets(host: string): [number, number, number, number] | null {
-  const parts = host.split(".");
-  if (parts.length !== 4) return null;
-  const octets = parts.map((part) => (/^\d{1,3}$/.test(part) ? Number(part) : NaN));
-  if (octets.some((value) => !Number.isInteger(value) || value < 0 || value > 255)) {
-    return null;
-  }
-  return octets as [number, number, number, number];
-}
+const privateHosts = new BlockList();
+privateHosts.addSubnet("0.0.0.0", 8);
+privateHosts.addSubnet("10.0.0.0", 8);
+privateHosts.addSubnet("100.64.0.0", 10);
+privateHosts.addSubnet("127.0.0.0", 8);
+privateHosts.addSubnet("169.254.0.0", 16);
+privateHosts.addSubnet("172.16.0.0", 12);
+privateHosts.addSubnet("192.168.0.0", 16);
+privateHosts.addSubnet("224.0.0.0", 3);
+privateHosts.addAddress("::", "ipv6");
+privateHosts.addAddress("::1", "ipv6");
+privateHosts.addSubnet("fe80::", 10, "ipv6");
+privateHosts.addSubnet("fc00::", 7, "ipv6");
 
-export interface AutoTrustMintPolicyOptions {
-  /**
-   * Test/dev hook: permit loopback mint hosts (e.g. an in-process fake mint).
-   * Never enabled by the daemon.
-   */
-  allowLoopback?: boolean;
-}
+export interface AutoTrustMintPolicyOptions { allowLoopback?: boolean }
 
-const LOCAL_HOSTNAME_SUFFIXES = [
-  ".localhost",
-  ".local",
-  ".internal",
-  ".lan",
-  ".home",
-  ".home.arpa",
-];
-
-function isLoopbackMintHost(host: string): boolean {
-  if (host === "localhost" || host.endsWith(".localhost")) return true;
-  if (host === "::1" || host === "0:0:0:0:0:0:0:1") return true;
-  const octets = parseIpv4Octets(host);
-  return octets !== null && octets[0] === 127;
-}
-
-/**
- * IP literals and local names that point at this machine or a private
- * network: loopback, private, link-local/metadata, CGNAT, ULA,
- * unspecified/reserved. Hostnames are not resolved (no DNS lookup), so a
- * public-looking name that resolves to a private address is not caught
- * syntactically; common local suffixes and single-label names are refused.
- */
-function isLocalOrPrivateMintHost(host: string): boolean {
-  if (isLoopbackMintHost(host)) return true;
-  if (LOCAL_HOSTNAME_SUFFIXES.some((suffix) => host.endsWith(suffix))) return true;
-  if (host === "::" || host === "0:0:0:0:0:0:0:0") return true;
-  if (/^fe[89ab][0-9a-f]:/.test(host)) return true; // fe80::/10 link-local
-  if (/^f[cd][0-9a-f]{2}:/.test(host)) return true; // fc00::/7 unique local
-  const octets = parseIpv4Octets(host);
-  if (octets) {
-    const [a, b] = octets;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
-    if (a >= 224) return true; // multicast / reserved
-    return false;
-  }
-  // An IPv6 literal always contains a colon; anything else without a dot is a
-  // single-label name that resolves through local search domains.
-  if (host.includes(":")) return false;
-  return !host.includes(".");
-}
-
-/**
- * A mint named by an incoming token is untrusted input (a provider refund, a
- * parked token, a peer's payment), so auto-trust refuses hosts that point at
- * this machine or a private network. Public HTTP and HTTPS mint URLs are
- * accepted. Manual `wallet mints add` stays unrestricted.
- */
+// Syntactic guard for token-supplied URLs, not a DNS or redirect check.
 export function isAutoTrustableMintUrl(
   mintUrl: string,
-  options: AutoTrustMintPolicyOptions = {},
+  { allowLoopback = false }: AutoTrustMintPolicyOptions = {},
 ): boolean {
-  let url: URL;
-  try {
-    url = new URL(mintUrl);
-  } catch {
-    return false;
-  }
-  if (url.username || url.password) return false;
+  const url = URL.parse(mintUrl);
+  if (!url || url.username || url.password) return false;
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
-  const host = url.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-  if (isLoopbackMintHost(host)) return options.allowLoopback === true;
-  return !isLocalOrPrivateMintHost(host);
-}
-
-function incomingMintUrlForToken(token: string): string | undefined {
-  try {
-    return normalizeMintUrl(getTokenMetadata(token).mint) || undefined;
-  } catch {
-    return undefined;
+  const host = url.hostname.replace(/^\[|\]$|\.$/g, "");
+  const ip = isIP(host);
+  if (ip) {
+    if (allowLoopback && (host === "::1" || host.startsWith("127."))) return true;
+    return !privateHosts.check(host, ip === 6 ? "ipv6" : "ipv4");
   }
-}
-
-/**
- * Every receive with a recognized mint URL counts as active for that mint
- * until it leaves the receive path, so a failed prepare never untrusts a mint
- * another receive is using.
- */
-const activeReceivesByMint = new Map<string, number>();
-
-function noteMintReceiveStart(mintUrl: string): void {
-  activeReceivesByMint.set(mintUrl, (activeReceivesByMint.get(mintUrl) ?? 0) + 1);
-}
-
-function noteMintReceiveEnd(mintUrl: string): void {
-  const remaining = (activeReceivesByMint.get(mintUrl) ?? 1) - 1;
-  if (remaining <= 0) activeReceivesByMint.delete(mintUrl);
-  else activeReceivesByMint.set(mintUrl, remaining);
-}
-
-/**
- * Serialize auto-trust per mint URL: two receives from the same new mint must
- * not interleave `addMint(trusted: false)` with `addMint(trusted: true)` or
- * one receive can briefly untrust the mint under the other's prepare.
- */
-const incomingMintTrustWork = new Map<string, Promise<void>>();
-
-function toRetryableMintFetchError(mintUrl: string, cause: unknown): Error {
-  const detail = cause instanceof Error ? cause.message : String(cause);
-  // Callers (routstr-sdk) classify retryable mint fetches on this exact
-  // substring, so normalize keyset/keys failures under the same prefix.
-  const message = detail.includes("Failed to fetch mint")
-    ? detail
-    : `Failed to fetch mint ${mintUrl}: ${detail}`;
-  const error = new Error(message, { cause });
-  error.name = "MintFetchError";
-  return error;
-}
-
-/**
- * Trust the mint named by an incoming token so the receive can be prepared.
- * Returns the mint URL only when this call newly trusted it; the caller uses
- * that to undo a trust that never produced a receive operation.
- *
- * Malformed tokens return undefined and are left to `ops.receive.prepare` so
- * the caller keeps its canonical "Invalid token" error. A mint that cannot be
- * fetched throws a `MintFetchError`-shaped error whose message starts with
- * "Failed to fetch mint", which callers treat as retryable, and stays
- * untrusted. A mint outside the auto-trust URL policy is refused (and logged)
- * without fetching, falling through to coco's "not trusted" error.
- */
-async function trustMintForIncomingToken(
-  manager: Pick<Manager, "mint">,
-  mintUrl: string,
-  options: AutoTrustMintPolicyOptions = {},
-): Promise<string | undefined> {
-  const previous = incomingMintTrustWork.get(mintUrl);
-  let didTrust = false;
-  const work = (async (): Promise<void> => {
-    await previous?.catch(() => {});
-    if (await manager.mint.isTrustedMint(mintUrl)) return;
-    if (!isAutoTrustableMintUrl(mintUrl, options)) {
-      logger.warn("Refusing to auto-trust local or private mint for incoming Cashu token", { mintUrl });
-      return;
-    }
-    logger.info("Trusting mint for incoming Cashu token", { mintUrl });
-    try {
-      // Fetch untrusted first: coco flips the trust flag before refreshing an
-      // existing mint row, so trusting first would leave an unreachable mint
-      // trusted when the refresh fails. The second call only flips the flag
-      // because the row was just refreshed.
-      await manager.mint.addMint(mintUrl, { trusted: false });
-      await manager.mint.addMint(mintUrl, { trusted: true });
-    } catch (cause) {
-      throw toRetryableMintFetchError(mintUrl, cause);
-    }
-    didTrust = true;
-  })();
-  incomingMintTrustWork.set(mintUrl, work);
-  try {
-    await work;
-  } finally {
-    if (incomingMintTrustWork.get(mintUrl) === work) incomingMintTrustWork.delete(mintUrl);
-  }
-  // Another receive may have trusted the mint first; callers only use this to
-  // undo trust after a failed prepare, and untrusting someone else's trust
-  // would be wrong.
-  return didTrust ? mintUrl : undefined;
-}
-
-async function untrustNewlyTrustedMint(
-  manager: Pick<Manager, "mint">,
-  mintUrl: string,
-): Promise<void> {
-  try {
-    await manager.mint.untrustMint(mintUrl);
-  } catch (error) {
-    logger.warn("Could not untrust mint after failed receive prepare", {
-      mintUrl,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
+  if (host === "localhost" || host.endsWith(".localhost")) return allowLoopback;
+  return host.includes(".") && !/\.(local|internal|lan|home|home\.arpa)$/.test(host);
 }
 
 const NPC_DEFAULT_BASE_URL = "https://npubx.cash";
@@ -2152,9 +1985,6 @@ export async function createCocoClient(
   options: CreateCocoClientOptions = {},
 ): Promise<WalletClient> {
   const configDir = options.walletDir || options.configDir || defaultWalletDir();
-  const autoTrustPolicy: AutoTrustMintPolicyOptions = {
-    allowLoopback: options.allowLoopbackMintAutoTrust === true,
-  };
   const configFile = join(configDir, "config.json");
   const dbPath = join(configDir, "coco.db");
   const walletPidFile =
@@ -2528,6 +2358,52 @@ export async function createCocoClient(
     },
   );
 
+  // Serialize trust through prepare per wallet and mint. A failed prepare must
+  // finish rolling back its trust before another receive can rely on it.
+  const mintPrepares: RecoveryWork = new Map();
+  const prepareReceive = (token: string) => {
+    const prepare = () => coco.ops.receive.prepare({ token });
+    let rawMint: string, mintUrl: string;
+    try {
+      rawMint = getTokenMetadata(token).mint;
+      mintUrl = normalizeMintUrl(rawMint);
+    } catch {
+      return prepare(); // Preserve coco's canonical invalid-token error.
+    }
+
+    const run = async () => {
+      if (await coco.mint.isTrustedMint(mintUrl)) return prepare();
+      // normalizeMintUrl strips credentials, so check the original token URL.
+      if (!isAutoTrustableMintUrl(rawMint, { allowLoopback: options.allowLoopbackMintAutoTrust })) {
+        logger.warn("Refusing to auto-trust mint for incoming Cashu token", { mintUrl });
+        return prepare();
+      }
+      logger.info("Trusting mint for incoming Cashu token", { mintUrl });
+      try {
+        // Coco flips trust before refreshing stale rows. Fetch first so a
+        // failed refresh cannot leave an unreachable mint trusted.
+        await coco.mint.addMint(mintUrl, { trusted: false });
+        await coco.mint.addMint(mintUrl, { trusted: true });
+      } catch (cause) {
+        // The SDK recognizes retryable errors by this substring.
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        const message = detail.includes("Failed to fetch mint")
+          ? detail : `Failed to fetch mint ${mintUrl}: ${detail}`;
+        throw new MintFetchError(mintUrl, message, cause);
+      }
+      try {
+        return await prepare();
+      } catch (error) {
+        await coco.mint.untrustMint(mintUrl).catch((cause) => {
+          logger.warn("Could not untrust mint after failed receive prepare", { mintUrl, error: String(cause) });
+        });
+        throw error;
+      }
+    };
+    const previous = mintPrepares.get(mintUrl) ?? Promise.resolve();
+    return trackRecovery(mintPrepares, mintUrl, previous.then(run, run));
+  };
+
   async function prepareOnlineSend(amount: number, mintUrl?: string, signal?: AbortSignal) {
     const targetMint = mintUrl
       ? normalizeMintUrl(mintUrl)
@@ -2675,19 +2551,9 @@ export async function createCocoClient(
       }
 
       let preparedOperationId: string | undefined;
-      const incomingMintUrl = incomingMintUrlForToken(token);
-      if (incomingMintUrl) noteMintReceiveStart(incomingMintUrl);
-      let newlyTrustedMintUrl: string | undefined;
       try {
         await waitForRecovery();
-        if (incomingMintUrl) {
-          newlyTrustedMintUrl = await trustMintForIncomingToken(
-            coco,
-            incomingMintUrl,
-            autoTrustPolicy,
-          );
-        }
-        const prepared = await coco.ops.receive.prepare({ token });
+        const prepared = await prepareReceive(token);
         preparedOperationId = prepared.id;
         updateReceiveToken(database, reservation.tokenHash, {
           state: "processing",
@@ -2747,19 +2613,8 @@ export async function createCocoClient(
           // Decode/validation failed before coco created an operation. Do not
           // permanently reserve malformed input or transient mint-fetch errors.
           releaseReceiveToken(database, reservation.tokenHash);
-          // A token that cannot even be prepared should not leave a mint this
-          // call auto-trusted permanently trusted, unless another receive is
-          // already using it.
-          if (
-            newlyTrustedMintUrl &&
-            (activeReceivesByMint.get(newlyTrustedMintUrl) ?? 0) <= 1
-          ) {
-            await untrustNewlyTrustedMint(coco, newlyTrustedMintUrl);
-          }
         }
         throw error;
-      } finally {
-        if (incomingMintUrl) noteMintReceiveEnd(incomingMintUrl);
       }
       });
     },
