@@ -107,8 +107,9 @@ listing to every model the enabled providers serve.
 
 With no `--model`, the command lists the curated routstr21 model ids. `--all`
 replaces that list with the whole catalog the enabled providers advertise — the
-same cheapest-per-model aggregation, so a model that appears in both lists has
-the same name, context length and id in either. Models outside the routstr21
+same most-complete-metadata aggregation (cheapest among equally described
+nodes), so a model that appears in both lists has the same name, context length
+and id in either. Models outside the routstr21
 list are not guaranteed routable: the curated list is the set requests are
 meant to use, and the extra rows are what the nodes publish. Both views come
 from the daemon's model cache, so `--all` costs no extra network I/O; a cold
@@ -893,8 +894,9 @@ The model catalog, as rendered by `routstrd models`. Returns
 `?all=true` (the CLI's `--all`) returns every model the enabled providers
 advertise instead of only the curated routstr21 ids.
 The `catalog` field identifies the returned list (`routstr21` or `available`).
-Both catalogs use the same cached, cheapest-per-model aggregation, so a model
-present in both is described identically in each. `?refresh=true` forces a
+Both catalogs use the same cached, most-complete-metadata aggregation (cheapest
+among equally described nodes), so a model present in both is described
+identically in each. `?refresh=true` forces a
 live refresh first and combines with `all`.
 
 ### `GET /models/:id/providers`
