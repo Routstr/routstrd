@@ -1381,12 +1381,21 @@ function imageUsage(modelId: string) {
  */
 function imageProxy(
   images: unknown[] = [{ b64_json: Buffer.from("fake-png-bytes").toString("base64") }],
+  imageCuration?: {
+    models: string[];
+    groups: Array<{ name: string; models: string[] }>;
+  },
 ) {
   let lastModel = "z-image-turbo";
   return (request: ProxyRequest) => {
     switch (request.path) {
       case "/models":
-        return Response.json({ output: IMAGE_CATALOG });
+        return Response.json({
+          output: {
+            ...IMAGE_CATALOG,
+            ...(imageCuration ? { imageCuration } : {}),
+          },
+        });
       case "/v1/images/generations":
         lastModel = (request.body as { model?: string } | undefined)?.model ?? lastModel;
         return Response.json({ created: 1, data: images });
@@ -1596,6 +1605,56 @@ describe("routstrd image", () => {
     // The chat model that also returns images is not an images-API model.
     expect(result.stdout).not.toContain("gpt-5.4-image-2");
     expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
+  });
+
+  test("lists recommended models first with their group label", async () => {
+    const result = await runAgainstProxy(
+      ["image", "--list"],
+      imageProxy(undefined, {
+        models: ["kling-v4-text-to-image", "z-image-turbo"],
+        groups: [
+          { name: "Best", models: ["kling-v4-text-to-image"] },
+          { name: "Cheapest", models: ["z-image-turbo"] },
+        ],
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const lines = result.stdout.split("\n");
+    const kling = lines.findIndex((line) => line.includes("kling-v4-text-to-image"));
+    const turbo = lines.findIndex((line) => line.includes("z-image-turbo"));
+    // Recommended order beats price order: Kling is pricier but curated first.
+    expect(kling).toBeGreaterThan(-1);
+    expect(kling).toBeLessThan(turbo);
+    expect(lines[kling]).toContain("Best");
+    expect(lines[turbo]).toContain("Cheapest");
+  });
+
+  test("calls the first recommended model when --model is omitted", async () => {
+    const dir = makeTempDir();
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png"), "--json"],
+      imageProxy(undefined, {
+        models: ["kling-v4-text-to-image", "z-image-turbo"],
+        groups: [{ name: "Best", models: ["kling-v4-text-to-image"] }],
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toMatchObject({ model: "kling-v4-text-to-image" });
+  });
+
+  test("falls back to the cheapest model when no curation is published", async () => {
+    const dir = makeTempDir();
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png"), "--json"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toMatchObject({ model: "z-image-turbo" });
   });
 
   test("refuses a missing prompt before spending sats", async () => {

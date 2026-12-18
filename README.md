@@ -15,7 +15,7 @@ For team-based routing, see [routstrd-auth](https://github.com/Routstr/routstrd-
 - **Daemon Mode**: Run routstrd as a background HTTP server
 - **Wallet Integration**: In-process Cashu wallet, with Lightning, NWC, and NPC support
 - **Provider Routing**: Automatically discovers and routes requests to available providers
-- **Image Generation**: `routstrd image` prompts the catalogue's image models (Kling, Seedream, Recraft, …) and writes the result to disk
+- **Image Generation**: `routstrd image` prompts the catalogue's image models (Kling, Seedream, Recraft, …), ranked by the curated recommendation list, and writes the result to disk
 - **Config Management**: Stores configuration in `~/.routstrd/`
 
 ## Requirements
@@ -197,8 +197,8 @@ models use `POST /v1/images/generations` — a chat request to one is rejected �
 and are listed by `--list` rather than by `models`, which shows the curated
 routstr21 set:
 ```sh
-routstrd image --list                    # image models and sats per image
-routstrd image "a red apple on a table"  # cheapest text->image model by default
+routstrd image --list                    # image models, recommended first, with sats per image
+routstrd image "a red apple on a table"  # first recommended text->image model by default
 routstrd image "a wide scene" -m kling-v4-text-to-image -s 1536x1024 -o scene.png
 routstrd image "a simple blue circle" --json
 ```

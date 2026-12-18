@@ -123,6 +123,7 @@ import {
   withFormatExtension,
   strippableFields,
   type ImageModel,
+  type ImageModelCuration,
   type OutputFormat,
   type UsageRow,
 } from "./utils/image-cli";
@@ -1740,18 +1741,28 @@ program
  *
  * `/models?all=true` is the only view that carries image models: the curated
  * routstr21 list behind `/v1/models` does not include them (Kling, Seedream, …),
- * even though they route. A failure is not fatal — `--model` still works — so
- * the caller gets an empty catalogue plus the error to report.
+ * even though they route. It also carries the curated recommendation list
+ * (`imageCuration`), which ranks those models without restricting them; an
+ * unreachable curation is omitted by the daemon and only affects ordering. A
+ * failure is not fatal — `--model` still works — so the caller gets an empty
+ * catalogue plus the error to report.
  */
 async function loadProviderCatalogue(): Promise<{
   models: ImageModel[];
+  imageCuration?: ImageModelCuration;
   error?: string;
 }> {
   try {
     const result = await callDaemon("/models?all=true");
     if (result.error) return { models: [], error: result.error };
-    const models = (result.output as { models?: ImageModel[] } | undefined)?.models;
-    return { models: Array.isArray(models) ? models : [] };
+    const output = result.output as
+      | { models?: ImageModel[]; imageCuration?: ImageModelCuration }
+      | undefined;
+    const models = output?.models;
+    return {
+      models: Array.isArray(models) ? models : [],
+      imageCuration: output?.imageCuration,
+    };
   } catch (error) {
     return {
       models: [],
@@ -1914,7 +1925,7 @@ program
   )
   .option(
     "-m, --model <id>",
-    "Image model to call (default: the cheapest text-to-image model the providers serve)",
+    "Image model to call (default: the first recommended text-to-image model the providers serve)",
   )
   .option("-n, --count <number>", "Number of images to generate (max 10)", "1")
   .option(
@@ -1940,7 +1951,7 @@ program
   .option("--provider <url>", "Pin one provider node for this request")
   .option(
     "--list",
-    "List the image models the providers serve, with sats per image",
+    "List the image models the providers serve, recommended first, with sats per image",
     false,
   )
   .option("--json", "Print a JSON summary instead of text", false)
@@ -1995,7 +2006,10 @@ program
     const catalogue = await loadProviderCatalogue();
 
     if (options.list) {
-      const lines = formatImageModelList(catalogue.models);
+      const lines = formatImageModelList(
+        catalogue.models,
+        catalogue.imageCuration,
+      );
       if (catalogue.error) {
         console.error(`Could not read the provider catalogue: ${catalogue.error}`);
         process.exit(1);
@@ -2011,7 +2025,7 @@ program
 
     const selected = options.model
       ? catalogue.models.find((model) => model.id === options.model)
-      : selectDefaultImageModel(catalogue.models);
+      : selectDefaultImageModel(catalogue.models, catalogue.imageCuration);
     const modelId = options.model ?? selected?.id;
 
     if (!modelId) {

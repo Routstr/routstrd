@@ -21,7 +21,7 @@ import {
   ProviderManager,
   formatModelPathWarmSummary,
 } from "@routstr/sdk/bun";
-import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
+import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger, ImageModelCuration } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
@@ -116,6 +116,12 @@ type DaemonDeps = {
    * keep working; absent, the route falls back to the curated view.
    */
   getAvailableModels?: (forceRefresh?: boolean) => Promise<any[]>;
+  /**
+   * Curated image-model recommendations (kind 38423, `d = routstr-image-models`).
+   * Optional so existing callers and test doubles keep working; absent,
+   * `GET /models` omits the field and clients fall back to price ordering.
+   */
+  getImageModelCuration?: (forceRefresh?: boolean) => Promise<ImageModelCuration>;
   getModelProviders: (
     modelId: string,
     includeDisabled?: boolean,
@@ -779,6 +785,8 @@ export function createDaemonRequestHandler(deps: {
     models: Record<string, unknown>,
     options?: { merge?: boolean; remove?: readonly string[] },
   ) => Promise<unknown>;
+  /** Curated image-model recommendations (kind 38423). Optional; see DaemonDeps. */
+  getImageModelCuration?: (forceRefresh?: boolean) => Promise<ImageModelCuration>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1725,8 +1733,18 @@ export function createDaemonRequestHandler(deps: {
         const models = available
           ? await available(forceRefresh)
           : await deps.getRoutstr21Models(forceRefresh);
+        // Image recommendations travel with the catalogue so `routstrd image`
+        // needs no second request; absent means no curation source was wired
+        // and the client orders by price instead.
+        const imageCuration = deps.getImageModelCuration
+          ? await deps.getImageModelCuration(forceRefresh)
+          : undefined;
         sendJson(res, 200, {
-          output: { models, catalog: available ? "available" : "routstr21" },
+          output: {
+            models,
+            catalog: available ? "available" : "routstr21",
+            ...(imageCuration ? { imageCuration } : {}),
+          },
         });
       } catch (error) {
         sendJson(res, 500, { error: toErrorMessage(error) });
