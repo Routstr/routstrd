@@ -88,6 +88,7 @@ import {
   historyStatus,
   isHistoryEntryType,
 } from "./utils/history";
+import { normalizeMintUrl } from "@cashu/coco-core";
 import { decode } from "light-bolt11-decoder";
 import { generateSecretKey, nip19 } from "nostr-tools";
 import { generateMnemonic } from "@scure/bip39";
@@ -3675,19 +3676,11 @@ export function isInsufficientSendError(message: string): boolean {
   ].some((pattern) => pattern.test(message.trim()));
 }
 
-/** Normalize a mint URL for comparison (host case, default port, trailing slash). */
+/** Same normalization the daemon applies, tolerating malformed input. */
 function mintKey(mintUrl: string): string {
   const trimmed = mintUrl.trim();
   try {
-    const url = new URL(trimmed);
-    if (
-      (url.protocol === "https:" && url.port === "443") ||
-      (url.protocol === "http:" && url.port === "80")
-    ) {
-      url.port = "";
-    }
-    const path = url.pathname === "/" ? "" : url.pathname.replace(/\/$/, "");
-    return `${url.protocol}//${url.host}${path}`;
+    return normalizeMintUrl(trimmed);
   } catch {
     return trimmed;
   }
