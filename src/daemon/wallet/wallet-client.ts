@@ -1,6 +1,7 @@
 import type { CashuPaymentStats } from "./payment-stats";
 import type { OfflineSweepOptions, OfflineSweepResult } from "./offline-sweep";
 import type { HistoryEntry } from "@cashu/coco-core";
+import type { Bolt11PaymentResult, SendBolt11Options } from "./send-bolt11";
 
 /**
  * Contract shared by every wallet implementation.
@@ -324,7 +325,16 @@ export interface WalletClient {
   markSendSpent(operationId: string): Promise<MarkSendSpentResult>;
   /** Explicit mint-backed sweep of aged pending offline tokens. */
   sweepOfflineSends?(options: OfflineSweepOptions): Promise<OfflineSweepResult>;
+  /** Human-readable result for the CLI/HTTP `/wallet/send/bolt11` route. */
   sendBolt11(invoice: string, mintUrl?: string): Promise<string>;
+  /**
+   * Pay a BOLT11 as a Cashu melt with the SDK's outcome contract (paid /
+   * pending / failed). Optional: clients that cannot report melt state omit it.
+   */
+  sendBolt11Detailed?(
+    invoice: string,
+    options?: SendBolt11Options,
+  ): Promise<Bolt11PaymentResult>;
   listMints(): Promise<string[]>;
   addMint(url: string): Promise<string>;
   getMintInfo(url: string): Promise<unknown>;

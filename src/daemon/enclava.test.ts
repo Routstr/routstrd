@@ -35,18 +35,18 @@ describe("primeEnclavaProviders", () => {
 describe("primeEnclavaOrLog", () => {
   test("without a transport it is a no-op", async () => {
     const log = logger();
-    await primeEnclavaOrLog(undefined, log, "startup");
+    await primeEnclavaOrLog(undefined, log, "scheduled refresh");
     expect(log.warn).not.toHaveBeenCalled();
     expect(log.error).not.toHaveBeenCalled();
   });
 
-  test("a priming failure is logged with the phase and never thrown (startup still listens, routing continues)", async () => {
+  test("a priming failure is logged with the phase and never thrown", async () => {
     const log = logger();
     await expect(
-      primeEnclavaOrLog(async () => { throw new Error("relay down"); }, log, "startup"),
+      primeEnclavaOrLog(async () => { throw new Error("relay down"); }, log, "scheduled refresh"),
     ).resolves.toBeUndefined();
     expect(log.error).toHaveBeenCalledTimes(1);
-    expect(log.error.mock.calls[0]![0]).toBe("Enclava priming failed during startup:");
+    expect(log.error.mock.calls[0]![0]).toBe("Enclava priming failed during scheduled refresh:");
     expect(String(log.error.mock.calls[0]![1])).toContain("relay down");
   });
 
@@ -58,7 +58,7 @@ describe("primeEnclavaOrLog", () => {
 });
 
 describe("the SDK primitive the daemon's priming relies on", () => {
-  test("client.primeEnclavaProviders() asks the transport to prime, which loads the pinned identity", async () => {
+  test("client.primeEnclavaProviders() asks the transport to prime, which loads the covered identity", async () => {
     // A fake transport records what the daemon's prime call reaches. The
     // real transport's prime loads the signed identity via the model manager
     // (readEnclavaIdentity would otherwise throw "prime Enclava discovery"
@@ -79,50 +79,14 @@ describe("the SDK primitive the daemon's priming relies on", () => {
     expect(prime).toHaveBeenCalledTimes(1);
   });
 
-  test("with a transport, the daemon's prime reaches transport.prime once per phase", async () => {
-    // The SDK's transport.prime is what calls modelManager.primeEnclavaIdentity
-    // with the pinned coordinate (covered by the SDK's own tests). What the
-    // daemon must guarantee is that its two phases reach it; a recording
-    // transport stands in for the real one, which needs loaded WASM trust.
-    const COORDINATE = `38421:${"ab".repeat(32)}:3`;
-    const ORIGIN = "https://p.example";
-    const primed: { coordinate: string; origin: string; force: boolean }[] = [];
-    const transport = {
-      pinnedOrigins: () => [ORIGIN],
-      isPinned: (o: string) => o === ORIGIN,
-      fetch: (() => { throw new Error("unused"); }) as never,
-      assertReady: async () => {},
-      prime: async (force: boolean) => {
-        primed.push({ coordinate: COORDINATE, origin: ORIGIN, force });
-        return new Map<string, PromiseSettledResult<void>>([[ORIGIN, { status: "fulfilled", value: void 0 }]]);
-      },
-    };
-    const client = new RoutstrClient({} as never, {} as never, {} as never, "min", "apikeys", {
-      enclava: { mode: "required", transport },
-    });
-    const prime = (force?: boolean) => client.primeEnclavaProviders(force);
-    // Startup and one scheduled pass: two phases, two primes. Neither forces
-    // a re-read of cached evidence.
-    await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "startup");
-    await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "scheduled refresh");
-    // An explicit operator refresh is the only phase that forces.
-    await primeEnclavaProviders(prime, logger(), true);
-    expect(primed).toEqual([
-      { coordinate: COORDINATE, origin: ORIGIN, force: false },
-      { coordinate: COORDINATE, origin: ORIGIN, force: false },
-      { coordinate: COORDINATE, origin: ORIGIN, force: true },
-    ]);
-  });
-
   test("force is forwarded to the SDK primitive, and omitted means not forced", async () => {
     const seen: (boolean | undefined)[] = [];
     const prime = async (force?: boolean) => {
       seen.push(force);
       return new Map<string, PromiseSettledResult<void>>();
     };
-    await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "startup");
     await primeEnclavaOrLog(() => primeEnclavaProviders(prime, logger()), logger(), "scheduled refresh");
     await primeEnclavaProviders(prime, logger(), true);
-    expect(seen).toEqual([false, false, true]);
+    expect(seen).toEqual([false, true]);
   });
 });

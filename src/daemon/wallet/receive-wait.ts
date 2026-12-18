@@ -17,3 +17,18 @@ export async function waitForReceive<T>(
   }
   return waitForRecoveryWork(work, timeoutMs);
 }
+
+/** Wait inside the shared work: startup delays neither extend a caller's
+ * deadline nor allow a timed-out caller to leave a second receive behind. */
+export function waitForReceiveAfterRecovery<T>(
+  outstanding: RecoveryWork,
+  tokenHash: string,
+  recovery: Promise<void>,
+  receive: () => Promise<T>,
+  timeoutMs?: number,
+): Promise<T> {
+  return waitForReceive(outstanding, tokenHash, async () => {
+    await recovery;
+    return receive();
+  }, timeoutMs);
+}

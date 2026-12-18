@@ -30,7 +30,10 @@ import {
   type PendingMintQuoteSource,
   type PendingMintSweepState,
 } from "./coco-client";
-import { OperationInProgressError } from "@cashu/coco-core";
+import { getEncodedToken, OperationInProgressError, ReceiveOpsApi, type ReceiveOperation } from "@cashu/coco-core";
+import { SqliteRepositories } from "@cashu/coco-sqlite-bun";
+import { Database } from "bun:sqlite";
+import { initReceiveDedupSchema, reserveReceiveToken, updateReceiveToken } from "./receive-dedup";
 import { logger } from "../../utils/logger";
 
 type GuardOptions = NonNullable<
@@ -253,6 +256,69 @@ describe("legacy cocod wallet migration", () => {
       await reopenedClient.dispose?.();
     }
   });
+});
+
+it("joins the stranded startup refresh for a persisted receive after startup has finished", async () => {
+  const walletDir = makeTempDir();
+  const mintUrl = "https://mint.example.com";
+  writeFileSync(join(walletDir, "config.json"), JSON.stringify({
+    mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+    defaultMintUrl: DEFAULT_TRUSTED_MINT_URLS[0], version: 1, encrypted: false,
+  }));
+  const dbPath = join(walletDir, "coco.db");
+  writeFileSync(dbPath, gunzipSync(readFileSync(join(import.meta.dir, "fixtures", "cocod-0.0.24-wallet.db.gz"))));
+  const db = new Database(dbPath);
+  const repo = new SqliteRepositories({ database: db });
+  const proof = { id: "00cadd580ab9ab9a", secret: "input-secret", amount: 8, C: `02${"11".repeat(32)}` };
+  const token = getEncodedToken({ mint: mintUrl, proofs: [proof], unit: "sat" });
+  const op: Extract<ReceiveOperation, { state: "executing" }> = {
+    id: "interrupted-receive", state: "executing", mintUrl, unit: "sat", amount: 8,
+    fee: 0, inputProofs: [proof], createdAt: 1, updatedAt: 1,
+    // This fixture already contains the output proof. Startup therefore selects
+    // this operation for targeted refresh without swapping or querying a mint.
+    outputData: { keep: [{ secret: Buffer.from("legacy-secret-8").toString("hex"),
+      blindingFactor: "01", blindedMessage: { amount: 8, id: proof.id, B_: proof.C } }], send: [] },
+  };
+  try {
+    await repo.init();
+    for (const url of DEFAULT_TRUSTED_MINT_URLS) {
+      await repo.mintRepository.addNewMint({ mintUrl: url, name: "Fixture mint", trusted: true,
+        mintInfo: { name: "Fixture mint", pubkey: proof.C, version: "fixture/1", contact: [], nuts: { 4: { methods: [], disabled: true }, 5: { methods: [], disabled: true } } }, createdAt: 1, updatedAt: 1 });
+    }
+    await repo.receiveOperationRepository.create(op);
+    initReceiveDedupSchema(db);
+    const { tokenHash } = reserveReceiveToken(db, token);
+    updateReceiveToken(db, tokenHash, { state: "processing", operationId: op.id });
+  } finally { db.close(); }
+
+  const release = Promise.withResolvers<void>();
+  const originalRefresh = ReceiveOpsApi.prototype.refresh;
+  const refresh = spyOn(ReceiveOpsApi.prototype, "refresh").mockImplementation(async function (this: ReceiveOpsApi, id) {
+    expect(id).toBe(op.id);
+    await release.promise;
+    return originalRefresh.call(this, id);
+  });
+  const probe = spyOn(globalThis, "fetch").mockImplementation(Object.assign(async (url: Parameters<typeof fetch>[0]) => {
+    expect(String(url)).toBe(`${mintUrl}/v1/info`);
+    return Response.json({});
+  }, { preconnect: fetch.preconnect }));
+  let client: Awaited<ReturnType<typeof createCocoClient>> | undefined;
+  try {
+    client = await createCocoClient({ walletDir, enableNpc: false, startupReceiveTimeoutMs: 5,
+      legacySocketPath: join(walletDir, "legacy.sock"), legacyPidPath: join(walletDir, "legacy.pid") });
+    await waitForWalletUnlocked(client);
+    expect(refresh).toHaveBeenCalledTimes(1); // startup timed out; its refresh has not finished
+    const retry = client.receiveCashu(token);
+    await Bun.sleep(0); // let the foreground path find its in-flight reservation
+    release.resolve();
+    expect(await retry).toBe("Token received successfully");
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(await client.receiveCashu(token)).toBe("Token already received successfully");
+  } finally {
+    release.resolve();
+    try { await client?.dispose?.(); }
+    finally { refresh.mockRestore(); probe.mockRestore(); }
+  }
 });
 
 describe("isZombieProcess", () => {

@@ -23,7 +23,6 @@ import {
   closeConfidentialConnections,
   createBunSqliteRequestLifecycleDriver,
   createEnclavaTransport,
-  loadEnclavaTrust,
 } from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
 import { primeEnclavaOrLog as runPrimingOrLog, primeEnclavaProviders as reportPriming } from "./enclava";
@@ -70,6 +69,7 @@ import {
 import { createWalletAdapter } from "./wallet";
 import type { AutoRefillConfig } from "./wallet/auto-refill";
 import { recoverParkedTokens } from "./wallet/parked-tokens";
+import { createTopUpSweep } from "./wallet/topup-sweep";
 import { createModelService } from "./models";
 import { resolveDaemonIdentity } from "./identity";
 import { createDaemonRequestHandler } from "./http";
@@ -128,20 +128,16 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       })
     : undefined;
 
-  // Load host trust before anything is written: a bad verifier override must
-  // fail startup with config.json exactly as the operator left it, the same
-  // guarantee the loader gives for an unparseable file. Pins carry identity
-  // only; loading them is not a check of the signed events or a live appraisal.
-  // This needs only the already-validated section, no adapters, and runs under
-  // `off` too so a later `providers tee required` needs no restart.
-  const enclavaTrust = config.enclava?.pins?.length
-    ? await loadEnclavaTrust({ verifier: config.enclava.verifier, pins: config.enclava.pins })
-    : undefined;
+  // Nothing is loaded from the host: there is no verifier override and no pin
+  // list any more. A node's identity is the listing it signs, the SDK carries
+  // the release signer and its own bundled verifier, and the signed release
+  // names its own image. The mode alone decides which admission policy later
+  // requests are graded under.
   startupProgress(
-    enclavaTrust
-      ? `Enclava pins loaded: mode ${config.enclava!.mode}, ${enclavaTrust.length} pinned origin(s); ` +
-        "signed listing and live appraisal are checked per request."
-      : `Enclava: mode ${config.enclava?.mode ?? "off"}, no pinned origins.`,
+    config.enclava && config.enclava.mode !== "off"
+      ? `Enclava: mode ${config.enclava.mode}; every attested origin is appraised per request, ` +
+        "against a team-signed image release and the SDK's own safety baseline."
+      : "Enclava: mode off.",
   );
 
   await ensureDirs();
@@ -183,16 +179,15 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   const mintDiscovery = new MintDiscovery(discoveryAdapter, {
     logger: daemonSdkLogger,
   });
-  const enclavaTransport = enclavaTrust
-    ? createEnclavaTransport({ pins: enclavaTrust, modelManager, discoveryAdapter })
-    : undefined;
-  // Priming appraises nothing over a socket: it loads the signed identity
-  // each pinned origin must present at request time, without which `required`
-  // would refuse every request to a pinned origin. Only meaningful with pins.
-  // The client is constructed after the wallet, which is after this point in
-  // startup; every caller runs after startup, so an unassigned client here
-  // would be a wiring bug, not a normal state, and is reported rather than
-  // hidden behind a silent return.
+  // Always present, so switching to `required` needs no restart. Coverage is
+  // every origin that publishes an enclave claim, and the SDK's verifier is
+  // loaded lazily on its first appraisal, so an `off` daemon pays nothing for
+  // carrying this. No pins and no appraiser are passed: a pin would only carry
+  // transport budgets now, and the bundled verifier is the only one we use.
+  const enclavaTransport = createEnclavaTransport({
+    modelManager,
+    discoveryAdapter,
+  });
   let refundClient: RoutstrClient | undefined;
   const primeEnclavaProviders = enclavaTransport
     ? (force = false) => {
@@ -347,16 +342,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       refundClient,
       requestResponseLogSink,
       ...(primeEnclavaProviders ? { primeEnclavaProviders } : {}),
-      ...(enclavaTrust
+      ...(enclavaTransport
         ? {
-            enclavaPins: enclavaTrust,
-            // What this process actually loaded. The mode switch compares it
-            // with config.json so `required` cannot be saved for a trust set
-            // the running transport never built.
-            enclavaTrustSpec: {
-              pins: config.enclava!.pins!,
-              ...(config.enclava?.verifier ? { verifier: config.enclava.verifier } : {}),
-            },
+            hasEnclavaTransport: true,
             enclavaOrigins: () => discoveryAdapter.getBaseUrlsList(),
           }
         : {}),
@@ -423,8 +411,9 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     } catch (error) {
       logger.error("Scheduled model refresh failed:", error);
     }
-    // Pinned identities are discovery state: reload them with the models so
-    // request-time checks never consult a stale listing.
+    // Identity evidence is discovery state: reload it for the origins this
+    // client has contacted, so request-time checks never consult a stale
+    // listing or one that has since been superseded.
     await primeEnclavaOrLog("scheduled refresh");
   };
 
@@ -483,8 +472,11 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // measures the next delay from when the pass settled.
   const REFUND_INTERVAL_MS = 42 * 60 * 1000; // 42 minutes
 
+  const sweepTopUps = createTopUpSweep(storageAdapter, refundClient.getBalanceManager());
+
   const runScheduledRefund = async (): Promise<void> => {
     logger.log("Running scheduled refund...");
+    await sweepTopUps();
     // Runs before the "nothing to refund" early return: a parked token can
     // exist with no API key left to refund.
     await recoverParkedTokens(refundClient, storageAdapter, {
@@ -577,6 +569,8 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
 
   startupProgress("Starting HTTP server...");
   server.listen(port, host, async () => {
+    // Recover durable top-ups without waiting for discovery or delaying HTTP startup.
+    void sweepTopUps();
     logger.log(`Routstr daemon listening on http://${host}:${port}/v1`);
     if (requestResponseLogDir) {
       logger.log(`Raw request/response logs: ${requestResponseLogDir}`);
@@ -620,12 +614,11 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
         startModelRefreshJob();
         startRefundJob();
         updateCheckJob.start();
-      })
-      // Priming needs only the completed bootstrap, not the refresh: run it
-      // on either outcome. A failed refresh is exactly when identity evidence
-      // is most likely stale, and `required` would otherwise refuse every
-      // request to a pinned origin until the next scheduled pass. Never throws.
-      .finally(() => primeEnclavaOrLog("startup"));
+      });
+    // No priming here. The transport covers origins lazily, so at this point it
+    // tracks none and a startup prime would iterate an empty map. The SDK
+    // loads missing evidence on the first covered request; the scheduled pass
+    // refreshes what has been contacted since.
   });
 }
 

@@ -7,6 +7,10 @@ import { logger } from "../../utils/logger";
 import { withTimeout } from "../../utils/with-timeout";
 import type { WalletClient } from "./wallet-client";
 import { startAutoRefillLoop, type AutoRefillConfig } from "./auto-refill";
+import type {
+  Bolt11PaymentResult,
+  SendBolt11Options,
+} from "./send-bolt11";
 
 /**
  * NWC reads (get_info/get_balance) should answer in a couple of seconds. If
@@ -432,6 +436,74 @@ export async function createWalletAdapter(
         return { success: false, amount: 0, unit: "sat", message: errorMessage };
       }
     },
+    /**
+     * Read-only NUT-07 check used by the SDK's stuck top-up guard.
+     *
+     * The SDK clears a pending top-up only when the mint reports *every* proof
+     * in the stored token as SPENT, so an empty set is the fail-safe answer for
+     * anything we cannot check: it can never clear the guard, while reporting a
+     * proof spent that is not would discard recoverable value. Decode errors
+     * and missing wallet support therefore return an empty set; a mint or
+     * transport failure is propagated, which the SDK treats as "unknown".
+     */
+    async checkTokenProofsSpent(
+      mintUrl: string,
+      token: string,
+    ): Promise<ReadonlySet<string>> {
+      let metadata: ReturnType<typeof getTokenMetadata>;
+      try {
+        metadata = getTokenMetadata(token);
+      } catch (error) {
+        logger.warn("checkTokenProofsSpent: cannot decode token", error);
+        return new Set();
+      }
+
+      const targetMint = metadata.mint || mintUrl;
+      const secrets = metadata.incompleteProofs.flatMap((proof) =>
+        typeof proof.secret === "string" && proof.secret.length > 0
+          ? [proof.secret]
+          : [],
+      );
+      if (!targetMint || secrets.length === 0) return new Set();
+
+      const check = client.checkParkedProofsSpent;
+      if (typeof check !== "function") return new Set();
+
+      // checkProofsStates hashes every secret and never reads the keyset id, so
+      // metadata proofs — which are exactly the proofs without a resolvable id
+      // — can be checked as-is. A v4 short keyset id needs no extra resolution.
+      // The SDK builds its expected-set from the same incompleteProofs list, so
+      // a partial answer can never be mistaken for a complete one there.
+      return check.call(
+        client,
+        targetMint,
+        secrets.map((secret) => ({ id: "", secret })),
+      );
+    },
+    // The SDK's `WalletAdapter.sendBolt11?` member: pay a BOLT11 as a Cashu melt
+    // and report the melt outcome (paid / pending / failed). Omitted when the
+    // wallet client cannot report melt state, so the SDK treats Lightning
+    // funding as unavailable rather than guessing success.
+    ...(typeof client.sendBolt11Detailed === "function"
+      ? {
+          sendBolt11(
+            invoice: string,
+            options?: SendBolt11Options,
+          ): Promise<Bolt11PaymentResult> {
+            const detailed = client.sendBolt11Detailed!;
+            const mintUrl = options?.mintUrl ?? activeMintUrl ?? undefined;
+            return detailed.call(client, invoice, {
+              ...(mintUrl !== undefined ? { mintUrl } : {}),
+              ...(options?.maxFee !== undefined
+                ? { maxFee: options.maxFee }
+                : {}),
+              ...(options?.expectedAmountSats !== undefined
+                ? { expectedAmountSats: options.expectedAmountSats }
+                : {}),
+            });
+          },
+        }
+      : {}),
   };
 
   // ── Auto-refill setup ────────────────────────────────────────
