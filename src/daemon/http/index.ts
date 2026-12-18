@@ -19,6 +19,7 @@ import {
   isInsufficientBalanceError,
   isProviderTopUpUnresolvedError,
   ProviderManager,
+  formatModelPathWarmSummary,
 } from "@routstr/sdk/bun";
 import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
@@ -1578,6 +1579,18 @@ export function createDaemonRequestHandler(deps: {
           // Persist first: a write that throws must not change how we route.
           saveDaemonConfig(config);
           settings.autoModelPath = enabled;
+          if (enabled) {
+            // Warm the lookup cache off the request path: enabling the setting
+            // must not make the next request pay a cold ranking budget.
+            void deps.providerManager
+              .warmModelPathCaches()
+              .then((results) => {
+                logger.log(`[auto-model-path] ${formatModelPathWarmSummary(results)}`);
+              })
+              .catch((error) => {
+                logger.error("[auto-model-path] Model-path warm failed:", error);
+              });
+          }
 
           return {
             output: {
