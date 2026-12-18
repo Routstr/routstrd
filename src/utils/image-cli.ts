@@ -36,6 +36,22 @@ export type ImageModel = {
   enabled?: boolean;
 };
 
+/**
+ * The curated image-model recommendation document, as the daemon serves it.
+ *
+ * `models` is the ranked list — best first — and doubles as the membership
+ * set: a model is recommended when it appears here. `groups` only labels those
+ * ids for display ("Best", "Cheapest", …). Recommending is ranking, never
+ * restriction: every image model in the catalogue stays requestable.
+ */
+export type ImageModelCuration = {
+  models: string[];
+  groups: Array<{ name: string; models: string[] }>;
+};
+
+/** Where a recommended model ranks and the group that labels it. */
+export type ImageModelRecommendation = { rank: number; group?: string };
+
 /** An image decoded from the response, before it is written anywhere. */
 export type DecodedImage =
   | { kind: "base64"; data: string }
@@ -117,16 +133,98 @@ function compareByPrice(a: ImageModel, b: ImageModel): number {
 /**
  * The model `routstrd image` calls when `--model` is not given.
  *
- * Text-to-image models rank first: a `text+image->image` entry can require a
- * reference image, which a bare prompt does not provide. Within each group the
- * cheapest wins, so the default is the least surprising thing to spend sats on.
+ * An advertised recommendation wins: the first recommended model the catalogue
+ * actually serves is the one the curation names as best, so a curated list
+ * changes the default rather than only the table. Text-to-image only — a
+ * `text+image->image` entry can require a reference image the prompt does not
+ * provide. With no curation, or when none of its ids is served, the cheapest
+ * prompt-only model wins, so the default is still the least surprising thing to
+ * spend sats on.
  */
 export function selectDefaultImageModel(
   models: ImageModel[],
+  curation?: ImageModelCuration,
 ): ImageModel | undefined {
   const candidates = imageModels(models);
   const promptOnly = candidates.filter((model) => !requiresInputImage(model));
+  const promptOnlyById = new Map(promptOnly.map((model) => [model.id, model]));
+  for (const id of recommendedImageModelIds(curation)) {
+    const recommended = promptOnlyById.get(id);
+    if (recommended) return recommended;
+  }
   return promptOnly[0] ?? candidates[0];
+}
+
+/**
+ * Rank and label the ids a curation document recommends.
+ *
+ * `models` fixes the order and the membership. A group is a label on ids the
+ * list already ranks, never a second ranking source; the first group naming a
+ * model is the label shown. Ids that reach only through a group (a curation
+ * document being edited) are appended in group order so they still rank.
+ * Malformed entries are skipped rather than failing the whole read: this is a
+ * display ordering over already-validated catalogue rows.
+ */
+export function imageModelRecommendations(
+  curation: ImageModelCuration | undefined,
+): Map<string, ImageModelRecommendation> {
+  const ranked = new Map<string, ImageModelRecommendation>();
+  if (!curation) return ranked;
+  let nextRank = 0;
+  for (const id of curation.models ?? []) {
+    if (typeof id !== "string") continue;
+    const key = id.trim();
+    if (!key || ranked.has(key)) continue;
+    ranked.set(key, { rank: nextRank++ });
+  }
+  for (const group of curation.groups ?? []) {
+    const name = typeof group?.name === "string" ? group.name.trim() : "";
+    if (!name || !Array.isArray(group?.models)) continue;
+    for (const id of group.models) {
+      if (typeof id !== "string") continue;
+      const key = id.trim();
+      if (!key) continue;
+      const existing = ranked.get(key);
+      if (existing) {
+        if (existing.group === undefined) existing.group = name;
+        continue;
+      }
+      ranked.set(key, { rank: nextRank++, group: name });
+    }
+  }
+  return ranked;
+}
+
+/** Recommended model ids in ranked order, as the curation names them. */
+function recommendedImageModelIds(
+  curation: ImageModelCuration | undefined,
+): string[] {
+  return [...imageModelRecommendations(curation)]
+    .sort(([, left], [, right]) => left.rank - right.rank)
+    .map(([id]) => id);
+}
+
+/**
+ * The catalogue in display order: recommended models first (best first), then
+ * everything else cheapest first.
+ *
+ * The recommended entries are the curation's order, not the price order —
+ * that is what "recommended" means — while the unrecommended remainder keeps
+ * the price ordering `imageModels` gives.
+ */
+export function sortImageModelsByRecommendation(
+  models: ImageModel[],
+  curation?: ImageModelCuration,
+): ImageModel[] {
+  const candidates = imageModels(models);
+  const ranked = imageModelRecommendations(curation);
+  if (ranked.size === 0) return candidates;
+  return [...candidates].sort((a, b) => {
+    const left = ranked.get(a.id)?.rank ?? Number.POSITIVE_INFINITY;
+    const right = ranked.get(b.id)?.rank ?? Number.POSITIVE_INFINITY;
+    if (left !== right) return left - right;
+    return compareByPrice(a, b);
+  });
 }
 
 export type ImageRequestOptions = {
@@ -503,19 +601,25 @@ export function formatSats(sats: number | undefined): string {
   return `${sats.toFixed(3)} sats`;
 }
 
-/** The `--list` table: one row per image model, cheapest first. */
-export function formatImageModelList(models: ImageModel[]): string[] {
-  const entries = imageModels(models);
+/** The `--list` table: one row per image model, recommended first. */
+export function formatImageModelList(
+  models: ImageModel[],
+  curation?: ImageModelCuration,
+): string[] {
+  const entries = sortImageModelsByRecommendation(models, curation);
   if (entries.length === 0) {
     return ["No image models found in the provider catalogue."];
   }
 
+  const ranked = imageModelRecommendations(curation);
   const rows = entries.map((model) => {
     const sats = satsPerImage(model);
     const resolutions = model.image_pricing?.resolutions ?? [];
     const inputs = model.architecture?.input_modalities ?? ["text"];
+    const recommendation = ranked.get(model.id);
     return {
       id: model.id,
+      group: recommendation ? recommendation.group ?? "Recommended" : "-",
       modality: inputs.includes("image") ? "text+image->image" : "text->image",
       price: sats === undefined ? "unknown" : sats.toFixed(2),
       resolutions: resolutions.length > 0 ? resolutions.join(", ") : "-",
@@ -523,6 +627,7 @@ export function formatImageModelList(models: ImageModel[]): string[] {
   });
 
   const idWidth = Math.max(...rows.map((row) => row.id.length), "MODEL".length);
+  const groupWidth = Math.max(...rows.map((row) => row.group.length), "GROUP".length);
   const modalityWidth = Math.max(
     ...rows.map((row) => row.modality.length),
     "MODALITY".length,
@@ -534,10 +639,10 @@ export function formatImageModelList(models: ImageModel[]): string[] {
 
   return [
     `${entries.length} image model${entries.length === 1 ? "" : "s"} in the provider catalogue:`,
-    `  ${"MODEL".padEnd(idWidth)}  ${"MODALITY".padEnd(modalityWidth)}  ${"SATS/IMAGE".padStart(priceWidth)}  RESOLUTIONS`,
+    `  ${"MODEL".padEnd(idWidth)}  ${"GROUP".padEnd(groupWidth)}  ${"MODALITY".padEnd(modalityWidth)}  ${"SATS/IMAGE".padStart(priceWidth)}  RESOLUTIONS`,
     ...rows.map(
       (row) =>
-        `  ${row.id.padEnd(idWidth)}  ${row.modality.padEnd(modalityWidth)}  ${row.price.padStart(priceWidth)}  ${row.resolutions}`,
+        `  ${row.id.padEnd(idWidth)}  ${row.group.padEnd(groupWidth)}  ${row.modality.padEnd(modalityWidth)}  ${row.price.padStart(priceWidth)}  ${row.resolutions}`,
     ),
   ];
 }

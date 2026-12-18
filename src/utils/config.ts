@@ -201,6 +201,13 @@ export interface RoutstrdConfig {
   routstrPubkey?: string;
   /** Nostr hex pubkey for the routstr-21 model list only (kind 38423). Falls back to routstrPubkey. */
   routstrModelsPubkey?: string;
+  /**
+   * Nostr hex pubkey for the curated image-model recommendation list (kind
+   * 38423, `d` = `routstr-image-models`). Defaults to routstr's image
+   * curation key; it is a separate document from the routstr-21 list, so it
+   * does not fall back to `routstrModelsPubkey`.
+   */
+  routstrImageModelsPubkey?: string;
   /** Nostr relay URLs for provider/model discovery (kinds 38421/38423/38425).
    * When unset, each method uses its own built-in defaults. */
   relays?: string[];

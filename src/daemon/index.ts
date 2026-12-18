@@ -9,6 +9,7 @@ import {
   MintDiscovery,
   createStorageAdapterFromStore,
   createSdkStore,
+  formatModelPathWarmSummary,
 } from "@routstr/sdk/bun";
 // Every SDK value the daemon constructs or matches comes from the bun
 // entrypoint. The SDK is built with tsup `splitting: false`, so each
@@ -168,6 +169,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     eventStoreDbPath: `${CONFIG_DIR}/events.db`,
     routstrPubkey: config.routstrPubkey,
     routstrModelsPubkey: config.routstrModelsPubkey,
+    routstrImageModelsPubkey: config.routstrImageModelsPubkey,
     nostrRelays: config.relays,
     identityPubkey: identity?.pubkey,
     identitySigner: identity?.sign,
@@ -205,6 +207,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
+    getImageModelCuration,
     getModelProviders,
     getModelPaths,
     getModelPathPolicySource,
@@ -323,6 +326,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       ensureProvidersBootstrapped,
       getRoutstr21Models,
       getAvailableModels,
+      getImageModelCuration,
       getModelProviders,
       getModelPaths,
       getModelPathPolicySource,
@@ -387,6 +391,30 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // restart; `createRecurringJob` owns the timer and the start/stop lifecycle.
   let disabledNoticeLogged = false;
 
+  /**
+   * Refresh the auto-pinned model-path lookups off the request path.
+   *
+   * Model-path ranking runs on every request, but its per-model node lookups
+   * are cached (10 min fresh, 1 h stale) and refreshed lazily. A cold or
+   * expired entry makes the next request wait for the ranking budget (6s)
+   * whenever any node is slow, so warm them with the model refresh instead:
+   * the cache then stays inside its stale window and no request pays the
+   * probe. Skipped while autoModelPath is disabled — nothing would read it.
+   */
+  const runModelPathWarm = async (label: string): Promise<void> => {
+    if (readConfigForBackgroundJob("model-path warm")?.autoModelPath !== true) return;
+    logger.debug(`[${label}] Warming model-path caches...`);
+    const warmStartedAt = Date.now();
+    try {
+      const results = await providerManager.warmModelPathCaches();
+      logger.log(
+        `[${label}] ${formatModelPathWarmSummary(results)} (${Date.now() - warmStartedAt}ms)`
+      );
+    } catch (error) {
+      logger.error(`[${label}] Model-path warm failed:`, error);
+    }
+  };
+
   const runScheduledRefresh = async (): Promise<void> => {
     // One line per pass at `info` (below); the phase markers stay at `debug`
     // because this repeats every 21 minutes and the pass is not news.
@@ -411,6 +439,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     } catch (error) {
       logger.error("Scheduled model refresh failed:", error);
     }
+    await runModelPathWarm("Scheduled");
     // Identity evidence is discovery state: reload it for the origins this
     // client has contacted, so request-time checks never consult a stale
     // listing or one that has since been superseded.
@@ -607,6 +636,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
             Date.now() - initialRefreshStartedAt,
           ),
         );
+        await runModelPathWarm("Initial");
       })
       .catch((error) => {
         logger.error("Initial model refresh failed:", error);

@@ -1786,3 +1786,80 @@ describe("model-path display agrees with installed SDK routing", () => {
     }
   });
 });
+
+/**
+ * The curated image-model recommendation list is optional metadata on a
+ * catalogue read: an unreachable curation must never fail `GET /models`, and a
+ * successful one is passed through unchanged (order is the ranking).
+ */
+describe("createModelService.getImageModelCuration", () => {
+  const emptyStore = { getState: () => ({}) } as unknown as SdkStore;
+
+  it("returns the SDK snapshot in the published order", async () => {
+    const curation = {
+      models: ["best-image-model", "cheaper-image-model"],
+      groups: [{ name: "Best", models: ["best-image-model"] }],
+    };
+    const calls: boolean[] = [];
+    const service = createModelService(
+      {
+        fetchImageModelCuration: async (forceRefresh: boolean) => {
+          calls.push(forceRefresh);
+          return curation;
+        },
+      } as never,
+      {} as never,
+      emptyStore,
+    );
+
+    expect(await service.getImageModelCuration()).toEqual(curation);
+    expect(await service.getImageModelCuration(true)).toEqual(curation);
+    expect(calls).toEqual([false, true]);
+  });
+
+  it("degrades to an empty list when the fetch throws", async () => {
+    const service = createModelService(
+      {
+        fetchImageModelCuration: async () => {
+          throw new Error("relays unreachable");
+        },
+      } as never,
+      {} as never,
+      emptyStore,
+    );
+
+    expect(await service.getImageModelCuration()).toEqual({ models: [], groups: [] });
+  });
+
+  it("keeps refreshing providers when the curation fetch throws", async () => {
+    const providers = ["https://provider.example"];
+    const calls: string[] = [];
+    const updates: { baseUrls?: string[]; disabled?: string[] } = {};
+    const store = {
+      getState: () => ({
+        disabledProviders: [],
+        setBaseUrlsList: (urls: string[]) => { updates.baseUrls = urls; },
+        setDisabledProviders: (urls: string[]) => { updates.disabled = urls; },
+      }),
+    } as unknown as SdkStore;
+    const service = createModelService(
+      {
+        bootstrapProviders: async () => { calls.push("providers"); return providers; },
+        fetchRoutstr21Models: async () => { calls.push("routstr21"); return []; },
+        fetchImageModelCuration: async () => {
+          calls.push("curation");
+          throw new Error("relays unreachable");
+        },
+        fetchModels: async () => { calls.push("models"); return []; },
+        syncReviewedProvidersFromNostr: async () => { calls.push("reviews"); return null; },
+      } as never,
+      {} as never,
+      store,
+    );
+
+    await service.refreshProvidersAndModels();
+
+    expect(calls).toEqual(["providers", "routstr21", "curation", "models", "reviews"]);
+    expect(updates.baseUrls).toEqual(providers);
+  });
+});

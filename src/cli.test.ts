@@ -8,9 +8,12 @@ import { npubFromSecretKey } from "./utils/nip98";
 import {
   collectRecentRequestsFromLines,
   formatAutoModelPathStatus,
+  findAlternativeMints,
   getLivePidFileOwner,
   initializeWallet,
+  isInsufficientSendError,
   parseAutoModelPathArg,
+  parseBolt11AmountSats,
   parseMonthlyLimitSats,
   parseStructuredLogLine,
 } from "./cli";
@@ -454,6 +457,289 @@ describe("offline sweep CLI", () => {
     expect(await new Response(proc.stderr).text()).toContain("unknown option '--include-offline'");
     expect(await proc.exited).toBe(1);
   });
+});
+
+describe("send mint fallback", () => {
+  const INVOICE_2000_SATS =
+    "lnbc20u1p3y0x3hpp5743k2g0fsqqxj7n8qzuhns5gmkk4djeejk3wkp64ppevgekvc0jsdqcve5kzar2v9nr5gpqd4hkuetesp5ez2g297jduwc20t6lmqlsg3man0vf2jfd8ar9fh8fhn2g8yttfkqxqy9gcqcqzys9qrsgqrzjqtx3k77yrrav9hye7zar2rtqlfkytl094dsp0ms5majzth6gt7ca6uhdkxl983uywgqqqqlgqqqvx5qqjqrzjqd98kxkpyw0l9tyy8r8q57k7zpy9zjmh6sez752wj6gcumqnj3yxzhdsmg6qq56utgqqqqqqqqqqqeqqjq7jd56882gtxhrjm03c93aacyfy306m4fq0tskf83c0nmet8zc2lxyyg3saz8x6vwcp26xnrlagf9semau3qm2glysp7sv95693fphvsp54l567";
+  const AMOUNTLESS_INVOICE = `lnbc1${"q".repeat(111)}lvhfca`;
+  const DEFAULT_MINT = "https://mint.minibits.cash/Bitcoin";
+  const ALT_MINT = "https://21mint.me";
+  const OTHER_MINT = "https://mint.cubabitcoin.org";
+
+  function sendResponder(
+    balances: Record<string, number>,
+    sendResponse: (request: ProxyRequest) => Response,
+  ) {
+    return (request: ProxyRequest): Response => {
+      if (request.path === "/wallet/status") {
+        return Response.json({ output: { state: "UNLOCKED" } });
+      }
+      if (request.path === "/wallet/balance") {
+        return Response.json({
+          output: { balances, unit: "sat", activeMint: DEFAULT_MINT },
+        });
+      }
+      if (request.path === "/wallet/send/bolt11" || request.path === "/wallet/send/cashu") {
+        return sendResponse(request);
+      }
+      return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+    };
+  }
+
+  test("explains the alternative mints instead of prompting without a TTY", async () => {
+    const result = await runAgainstProxy(
+      ["send", INVOICE_2000_SATS],
+      sendResponder(
+        { [DEFAULT_MINT]: 276, [ALT_MINT]: 8919, [OTHER_MINT]: 6828 },
+        () => Response.json({ error: "Not enough proofs to send" }, { status: 500 }),
+      ),
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain(`Default mint could not cover the send`);
+    expect(result.stderr).toContain("before fees");
+    expect(result.stderr).toContain(ALT_MINT);
+    expect(result.stderr).toContain("8919 sats");
+    expect(result.stderr).toContain("--any-mint");
+    expect(result.requests.filter((r) => r.path === "/wallet/send/bolt11")).toHaveLength(1);
+  });
+
+  test("--any-mint pays a bolt11 invoice from the best funded alternative", async () => {
+    const result = await runAgainstProxy(
+      ["send", INVOICE_2000_SATS, "--any-mint"],
+      sendResponder(
+        { [DEFAULT_MINT]: 276, [ALT_MINT]: 8919, [OTHER_MINT]: 6828 },
+        (request) => {
+          if (!(request.body as { mintUrl?: string } | undefined)?.mintUrl) {
+            return Response.json({ error: "Not enough proofs to send" }, { status: 500 });
+          }
+          return Response.json({ output: { message: "Payment sent successfully" } });
+        },
+      ),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const sends = result.requests.filter((r) => r.path === "/wallet/send/bolt11");
+    expect(sends.map((r) => (r.body as { mintUrl?: string }).mintUrl)).toEqual([
+      undefined,
+      ALT_MINT,
+    ]);
+    expect(result.stderr).toContain(`Using ${ALT_MINT} (8919 sats)`);
+    expect(result.stdout).toContain("Payment sent successfully");
+  });
+
+  test("--any-mint sends Cashu from an alternative mint", async () => {
+    const result = await runAgainstProxy(
+      ["wallet", "send", "cashu", "500", "--any-mint"],
+      sendResponder({ [DEFAULT_MINT]: 100, [ALT_MINT]: 1000 }, (request) => {
+        if (!(request.body as { mintUrl?: string } | undefined)?.mintUrl) {
+          return Response.json({ error: "Not enough funds available to send" }, { status: 500 });
+        }
+        return Response.json({ output: { token: "cashu-token", amount: 500 } });
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const sends = result.requests.filter((r) => r.path === "/wallet/send/cashu");
+    expect(sends.at(-1)?.body).toEqual({
+      amount: 500,
+      offline: false,
+      mintUrl: ALT_MINT,
+    });
+  });
+
+  test("keeps using the default mint when it covers the amount", async () => {
+    const result = await runAgainstProxy(
+      ["wallet", "send", "cashu", "500"],
+      sendResponder({ [DEFAULT_MINT]: 1000, [ALT_MINT]: 5000 }, () =>
+        Response.json({ output: { token: "cashu-token", amount: 500 } }),
+      ),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const sends = result.requests.filter((r) => r.path === "/wallet/send/cashu");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]?.body).toEqual({ amount: 500, offline: false });
+    expect(result.requests.some((r) => r.path === "/wallet/balance")).toBe(false);
+  });
+
+  test("falls back to the next mint with enough balance after a swap refusal", async () => {
+    const result = await runAgainstProxy(["send", "500", "--any-mint"], (request) => {
+      if (request.path === "/wallet/status") {
+        return Response.json({ output: { state: "UNLOCKED" } });
+      }
+      if (request.path === "/wallet/balance") {
+        return Response.json({
+          output: { balances: { [ALT_MINT]: 800, [OTHER_MINT]: 500 } },
+        });
+      }
+      if (request.path === "/wallet/mints") {
+        return Response.json({ output: { defaultMint: DEFAULT_MINT } });
+      }
+      if (request.path === "/wallet/send/cashu") {
+        if ((request.body as { mintUrl?: string }).mintUrl === OTHER_MINT) {
+          return Response.json({ output: { token: "cashu-token" } });
+        }
+        return Response.json({ error: "Not enough funds available for swap" }, { status: 500 });
+      }
+      return Response.json({ error: "Unknown endpoint." }, { status: 404 });
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(
+      result.requests
+        .filter((r) => r.path === "/wallet/send/cashu")
+        .map((r) => (r.body as { mintUrl?: string }).mintUrl),
+    ).toEqual([undefined, ALT_MINT, OTHER_MINT]);
+  });
+
+  test("retries an amountless bolt11 invoice across funded mints", async () => {
+    const result = await runAgainstProxy(
+      ["send", AMOUNTLESS_INVOICE, "--any-mint"],
+      sendResponder(
+        { [DEFAULT_MINT]: 100, [ALT_MINT]: 5000, [OTHER_MINT]: 0 },
+        (request) => {
+          if (!(request.body as { mintUrl?: string } | undefined)?.mintUrl) {
+            return Response.json({ error: "Insufficient proofs to pay melt quote" }, { status: 500 });
+          }
+          return Response.json({ output: { message: "Payment sent successfully" } });
+        },
+      ),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(
+      result.requests
+        .filter((r) => r.path === "/wallet/send/bolt11")
+        .map((r) => (r.body as { mintUrl?: string }).mintUrl),
+    ).toEqual([undefined, ALT_MINT]);
+  });
+
+  test("stops after exhausting all mints, including the default, once each", async () => {
+    const attempts: (string | undefined)[] = [];
+    const result = await runAgainstProxy(
+      ["send", INVOICE_2000_SATS, "--any-mint"],
+      sendResponder({ [DEFAULT_MINT]: 2000, [OTHER_MINT]: 2100, [ALT_MINT]: 2200 }, (request) => {
+        attempts.push((request.body as { mintUrl?: string } | undefined)?.mintUrl);
+        return Response.json({ error: "Insufficient proofs to pay melt quote after fees" }, { status: 500 });
+      }),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(attempts).toEqual([undefined, ALT_MINT, OTHER_MINT]);
+    expect(result.stderr).toContain("after fees");
+    expect(result.stderr).toContain("Tried every candidate mint");
+  });
+
+  for (const error of [
+    "Payment pending: Not enough proofs to send",
+    "Insufficient balance; payment outcome unknown",
+    "Daemon request timed out",
+  ]) {
+    test(`never retries: ${error}`, async () => {
+      const result = await runAgainstProxy(
+        ["send", INVOICE_2000_SATS, "--any-mint"],
+        sendResponder({ [DEFAULT_MINT]: 2000, [ALT_MINT]: 5000 }, () =>
+          Response.json({ error }, { status: 500 }),
+        ),
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.requests.filter((r) => r.path === "/wallet/send/bolt11")).toHaveLength(1);
+    });
+  }
+
+  test("never switches away from an explicit mint", async () => {
+    const result = await runAgainstProxy(
+      ["send", "500", "--mint-url", ALT_MINT],
+      sendResponder({ [OTHER_MINT]: 5000 }, () =>
+        Response.json({ error: "Not enough funds available to send" }, { status: 500 }),
+      ),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.requests.filter((r) => r.path === "/wallet/send/cashu")).toHaveLength(1);
+    expect(result.requests.some((r) => r.path === "/wallet/balance")).toBe(false);
+    expect(result.stderr).not.toContain("Tried every candidate mint");
+  });
+
+  test("rejects combining --any-mint with --mint-url", async () => {
+    const result = await runAgainstProxy(
+      ["send", INVOICE_2000_SATS, "--any-mint", "--mint-url", ALT_MINT],
+      sendResponder({}, () => Response.json({ output: {} })),
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("--any-mint cannot be combined with --mint-url");
+  });
+});
+
+describe("send mint helpers", () => {
+  test("decodes the invoice amount in whole sats", () => {
+    expect(
+      parseBolt11AmountSats(
+        "lnbc20u1p3y0x3hpp5743k2g0fsqqxj7n8qzuhns5gmkk4djeejk3wkp64ppevgekvc0jsdqcve5kzar2v9nr5gpqd4hkuetesp5ez2g297jduwc20t6lmqlsg3man0vf2jfd8ar9fh8fhn2g8yttfkqxqy9gcqcqzys9qrsgqrzjqtx3k77yrrav9hye7zar2rtqlfkytl094dsp0ms5majzth6gt7ca6uhdkxl983uywgqqqqlgqqqvx5qqjqrzjqd98kxkpyw0l9tyy8r8q57k7zpy9zjmh6sez752wj6gcumqnj3yxzhdsmg6qq56utgqqqqqqqqqqqeqqjq7jd56882gtxhrjm03c93aacyfy306m4fq0tskf83c0nmet8zc2lxyyg3saz8x6vwcp26xnrlagf9semau3qm2glysp7sv95693fphvsp54l567",
+      ),
+    ).toBe(2000);
+    expect(parseBolt11AmountSats(`lnbc1${"q".repeat(111)}lvhfca`)).toBeUndefined();
+    expect(parseBolt11AmountSats("not-an-invoice")).toBeUndefined();
+    expect(parseBolt11AmountSats("")).toBeUndefined();
+  });
+
+  test("orders alternative mints and excludes the tried mint", () => {
+    expect(
+      findAlternativeMints(
+        {
+          "https://default.example": 100,
+          "https://small.example": 499,
+          "https://tie-b.example": 1000,
+          "https://big.example": 5000,
+          "https://tie-a.example": 1000,
+        },
+        ["HTTPS://default.example:443/"],
+        500,
+      ),
+    ).toEqual([
+      { mintUrl: "https://big.example", balance: 5000 },
+      { mintUrl: "https://tie-a.example", balance: 1000 },
+      { mintUrl: "https://tie-b.example", balance: 1000 },
+    ]);
+  });
+
+  test("treats any funded mint as a candidate when the amount is unknown", () => {
+    expect(
+      findAlternativeMints(
+        { "https://default.example": 100, "https://empty.example": 0, "https://alt.example": 250 },
+        ["https://default.example"],
+      ),
+    ).toEqual([{ mintUrl: "https://alt.example", balance: 250 }]);
+    expect(findAlternativeMints({ "https://alt.example": 1000 }, [], 0)).toEqual([]);
+  });
+
+  for (const message of [
+    "Not enough proofs to send",
+    "Insufficient balance: need 2000 sats, have 0 sats available. ",
+    "Insufficient balance: need 2000 sats, have 0 sats available. Largest mint balance: 5000 sats from https://alt.example",
+    "Not enough funds available to send",
+    "Not enough funds available for swap",
+    "Insufficient proofs to pay melt quote",
+    "Insufficient proofs to pay melt quote after fees",
+    "Offline send cannot cover 500 sats without a swap (300 sats available in 2 proofs)",
+  ]) {
+    test(`recognises insufficiency: ${message}`, () => {
+      expect(isInsufficientSendError(message)).toBe(true);
+    });
+  }
+
+  for (const message of [
+    "Payment pending: Not enough proofs to send",
+    "Insufficient balance; payment outcome unknown",
+    "Daemon request timed out",
+    "Insufficient proofs to pay melt quote: quote expired",
+    "",
+  ]) {
+    test(`does not retry on: ${JSON.stringify(message)}`, () => {
+      expect(isInsufficientSendError(message)).toBe(false);
+    });
+  }
 });
 
 describe("parseMonthlyLimitSats", () => {
@@ -1095,12 +1381,21 @@ function imageUsage(modelId: string) {
  */
 function imageProxy(
   images: unknown[] = [{ b64_json: Buffer.from("fake-png-bytes").toString("base64") }],
+  imageCuration?: {
+    models: string[];
+    groups: Array<{ name: string; models: string[] }>;
+  },
 ) {
   let lastModel = "z-image-turbo";
   return (request: ProxyRequest) => {
     switch (request.path) {
       case "/models":
-        return Response.json({ output: IMAGE_CATALOG });
+        return Response.json({
+          output: {
+            ...IMAGE_CATALOG,
+            ...(imageCuration ? { imageCuration } : {}),
+          },
+        });
       case "/v1/images/generations":
         lastModel = (request.body as { model?: string } | undefined)?.model ?? lastModel;
         return Response.json({ created: 1, data: images });
@@ -1310,6 +1605,56 @@ describe("routstrd image", () => {
     // The chat model that also returns images is not an images-API model.
     expect(result.stdout).not.toContain("gpt-5.4-image-2");
     expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
+  });
+
+  test("lists recommended models first with their group label", async () => {
+    const result = await runAgainstProxy(
+      ["image", "--list"],
+      imageProxy(undefined, {
+        models: ["kling-v4-text-to-image", "z-image-turbo"],
+        groups: [
+          { name: "Best", models: ["kling-v4-text-to-image"] },
+          { name: "Cheapest", models: ["z-image-turbo"] },
+        ],
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const lines = result.stdout.split("\n");
+    const kling = lines.findIndex((line) => line.includes("kling-v4-text-to-image"));
+    const turbo = lines.findIndex((line) => line.includes("z-image-turbo"));
+    // Recommended order beats price order: Kling is pricier but curated first.
+    expect(kling).toBeGreaterThan(-1);
+    expect(kling).toBeLessThan(turbo);
+    expect(lines[kling]).toContain("Best");
+    expect(lines[turbo]).toContain("Cheapest");
+  });
+
+  test("calls the first recommended model when --model is omitted", async () => {
+    const dir = makeTempDir();
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png"), "--json"],
+      imageProxy(undefined, {
+        models: ["kling-v4-text-to-image", "z-image-turbo"],
+        groups: [{ name: "Best", models: ["kling-v4-text-to-image"] }],
+      }),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toMatchObject({ model: "kling-v4-text-to-image" });
+  });
+
+  test("falls back to the cheapest model when no curation is published", async () => {
+    const dir = makeTempDir();
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png"), "--json"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const request = result.requests.find((req) => req.path === "/v1/images/generations");
+    expect(request?.body).toMatchObject({ model: "z-image-turbo" });
   });
 
   test("refuses a missing prompt before spending sats", async () => {
