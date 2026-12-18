@@ -1077,4 +1077,57 @@ describe("/keys/api/delete", () => {
     expect(res.status).toBe(200);
     expect(res.json().output).toMatchObject({ removed: true, refunded: false, forced: true });
   });
+
+  it("--force refuses to delete a key during an unresolved top-up", async () => {
+    const { handler, manager, storage, original } = await setup();
+    storage.addXcashuToken(PROVIDER_A, "cashu-pending");
+    storage.setXcashuTopUpState?.(PROVIDER_A, "cashu-pending", "pending");
+    manager.refundApiKey = async () => {
+      // The SDK reports an active top-up as a skipped refund; it must not look
+      // like a harmless missing balance.
+      return { success: false, skipped: true, message: "Provider wallet operation locked; topup in progress" };
+    };
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+    expect(res.status).toBe(409);
+    expect(res.json().error).toContain("top-up");
+    expect(res.json().output).toMatchObject({ removed: false, refunded: false, topUpPending: true });
+  });
+
+  it("--force refuses to delete a key with an open Lightning top-up invoice", async () => {
+    const { handler, manager, storage, store, original } = await setup();
+    store.getState().setLightningInvoices({
+      [PROVIDER_A]: [{
+        baseUrl: PROVIDER_A, purpose: "topup", invoiceId: "inv-1", bolt11: "lnbc1test",
+        amountSats: 1000, paymentHash: "hash", expiresAt: Math.floor(Date.now() / 1000) + 3600,
+        createdAt: Date.now(), paymentPendingAt: Date.now(),
+      }],
+    });
+    manager.refundApiKey = async () => ({ success: false, message: "provider offline" });
+    const res = await call(handler, "POST", "/keys/api/delete", { baseUrl: PROVIDER_A, force: true });
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+    expect(res.status).toBe(409);
+    expect(res.json().output).toMatchObject({ removed: false, refunded: false, topUpPending: true });
+  });
+
+  it("--force deletes the key when the top-up ledger has only a leftover cleanup row", async () => {
+    const { handler, manager, storage } = await setup();
+    storage.addXcashuToken(PROVIDER_A, "cashu-settled");
+    storage.setXcashuTopUpState?.(PROVIDER_A, "cashu-settled", "unsent");
+    manager.refundApiKey = async () => ({ success: false, message: "provider offline" });
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(res.status).toBe(200);
+    expect(storage.getApiKey(PROVIDER_A)).toBeNull();
+    expect(res.json().output).toMatchObject({ removed: true, forced: true });
+  });
+
+  it("--force refuses to delete a key while its top-up ledger row still awaits cleanup", async () => {
+    const { handler, manager, storage, original } = await setup();
+    storage.addXcashuToken(PROVIDER_A, "cashu-settled");
+    storage.setXcashuTopUpState?.(PROVIDER_A, "cashu-settled", "settled_cleanup_pending");
+    manager.refundApiKey = async () => ({ success: false, message: "provider offline" });
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(res.status).toBe(409);
+    expect(storage.getApiKey(PROVIDER_A)).toMatchObject(original);
+  });
 });

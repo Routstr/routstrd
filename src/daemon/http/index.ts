@@ -6,6 +6,7 @@ import {
 } from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
+import { hasPendingTopUp } from "../wallet/topup-pending";
 import { randomBytes } from "crypto";
 import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
@@ -2047,6 +2048,14 @@ export function createDaemonRequestHandler(deps: {
               error:
                 "Refund outcome for this key is unresolved; deleting it could strand a payout. Retry the refund instead of --force.",
               output: { ...output, removed: false, refunded: false, refundPending: true },
+            });
+            return;
+          }
+          if (stored && stored.key === existing.key && hasPendingTopUp(deps.storageAdapter, existing.baseUrl)) {
+            sendJson(res, 409, {
+              error:
+                "A top-up for this provider is still in progress or awaiting settlement; --force cannot delete the key while funds may still be credited. Wait for the top-up to settle and retry.",
+              output: { ...output, removed: false, refunded: false, topUpPending: true },
             });
             return;
           }
