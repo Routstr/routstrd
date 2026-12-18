@@ -1575,15 +1575,18 @@ export function createDaemonRequestHandler(deps: {
           }
 
           const config = await loadDaemonConfig();
+          const wasEnabled = settings.autoModelPath;
           config.autoModelPath = enabled;
           // Persist first: a write that throws must not change how we route.
           saveDaemonConfig(config);
           settings.autoModelPath = enabled;
-          if (enabled) {
+          if (enabled && !wasEnabled) {
             // Warm the lookup cache off the request path: enabling the setting
-            // must not make the next request pay a cold ranking budget.
-            void deps.providerManager
-              .warmModelPathCaches()
+            // must not make the next request pay a cold ranking budget. Start
+            // the call inside a promise chain so a synchronous throw is
+            // reported instead of failing the toggle after it has persisted.
+            void Promise.resolve()
+              .then(() => deps.providerManager.warmModelPathCaches())
               .then((results) => {
                 logger.log(`[auto-model-path] ${formatModelPathWarmSummary(results)}`);
               })
