@@ -19,6 +19,14 @@ function assert(cond: unknown, msg: string): void {
 /** Values the handler passed to the routing implementation, oldest first. */
 const routedAutoModelPath: boolean[] = [];
 
+/** Number of times the toggle route asked to warm model-path caches. */
+let warmCount = 0;
+/** What the stubbed warm pass does; tests can make it reject or throw. */
+let warmBehavior: () => Promise<unknown[]> = async () => [];
+
+/** Let the route's fire-and-forget warm promise run. */
+const flushBackground = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
 /**
  * Build handler deps with an explicit startup value for autoModelPath (that is
  * what the daemon boots with) plus a stub routing implementation, so the
@@ -42,7 +50,12 @@ function stubDeps(autoModelPath: boolean) {
     maxTokens: 64000,
     autoModelPath,
     usageTrackingDriver: {},
-    providerManager: {},
+    providerManager: {
+      warmModelPathCaches: () => {
+        warmCount += 1;
+        return warmBehavior();
+      },
+    },
     refundClient: {},
     routeRequests: async (params: { autoModelPath?: boolean }) => {
       routedAutoModelPath.push(params.autoModelPath === true);
@@ -176,6 +189,12 @@ switch (scenario) {
         "enable was not persisted to config.json",
       );
 
+      await flushBackground();
+      assert(
+        warmCount === 1,
+        `enabling from off must trigger one warm, got ${warmCount}`,
+      );
+
       const after = await api.get();
       assert(after.output?.autoModelPath === true, "live value after enable");
       assert(after.output?.configured === true, "configured after enable");
@@ -220,7 +239,95 @@ switch (scenario) {
         loadDaemonConfigSync().autoModelPath === false,
         "disable was not persisted to config.json",
       );
+      await flushBackground();
+      assert(
+        warmCount === 0,
+        `a no-op enable and a disable must not warm, got ${warmCount}`,
+      );
       assert((await api.route()) === false, "routing must drop the flag");
+    });
+    break;
+  }
+
+  // Enabling from off starts a warm pass once; repeating the same value or
+  // disabling must not re-probe the nodes, and only a fresh off -> on
+  // transition warms again.
+  case "warm-on-enable-transition": {
+    saveDaemonConfig({ ...loadDaemonConfigSync(), autoModelPath: false });
+
+    await withServer(false, async (port) => {
+      const api = client(port);
+
+      const enabled = await api.post({ enabled: true });
+      assert(enabled.status === 200, `enable status: ${enabled.status}`);
+      await flushBackground();
+      assert(warmCount === 1, `first enable must warm once, got ${warmCount}`);
+
+      const repeated = await api.post({ enabled: true });
+      assert(repeated.status === 200, `repeat status: ${repeated.status}`);
+      await flushBackground();
+      assert(
+        warmCount === 1,
+        `repeating enabled:true must not warm again, got ${warmCount}`,
+      );
+
+      const disabled = await api.post({ enabled: false });
+      assert(disabled.status === 200, `disable status: ${disabled.status}`);
+      await flushBackground();
+      assert(warmCount === 1, `disabling must not warm, got ${warmCount}`);
+
+      const reenabled = await api.post({ enabled: true });
+      assert(reenabled.status === 200, `reenable status: ${reenabled.status}`);
+      await flushBackground();
+      assert(
+        warmCount === 2,
+        `a fresh off -> on transition must warm again, got ${warmCount}`,
+      );
+    });
+    break;
+  }
+
+  // A warm pass that throws synchronously or rejects must not turn the toggle
+  // into a 500 after the setting has already been persisted.
+  case "warm-failure-keeps-toggle-ok": {
+    saveDaemonConfig({ ...loadDaemonConfigSync(), autoModelPath: false });
+
+    await withServer(false, async (port) => {
+      const api = client(port);
+
+      warmBehavior = () => {
+        throw new Error("sync boom");
+      };
+      const syncFailure = await api.post({ enabled: true });
+      assert(
+        syncFailure.status === 200,
+        `a synchronous warm throw must keep 200, got ${syncFailure.status}`,
+      );
+      assert(
+        syncFailure.body.output?.autoModelPath === true,
+        "the toggle must still apply after a sync warm throw",
+      );
+      assert(
+        loadDaemonConfigSync().autoModelPath === true,
+        "the toggle must still persist after a sync warm throw",
+      );
+      await flushBackground();
+      assert(warmCount === 1, `sync failure must still attempt warm, got ${warmCount}`);
+
+      warmBehavior = () => Promise.reject(new Error("async boom"));
+      const disabled = await api.post({ enabled: false });
+      assert(disabled.status === 200, `disable status: ${disabled.status}`);
+      const asyncFailure = await api.post({ enabled: true });
+      assert(
+        asyncFailure.status === 200,
+        `an async warm rejection must keep 200, got ${asyncFailure.status}`,
+      );
+      assert(
+        asyncFailure.body.output?.autoModelPath === true,
+        "the toggle must still apply after an async warm rejection",
+      );
+      await flushBackground();
+      assert(warmCount === 2, `async failure must still attempt warm, got ${warmCount}`);
     });
     break;
   }
