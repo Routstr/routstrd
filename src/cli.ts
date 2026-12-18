@@ -14,10 +14,12 @@ import {
   DaemonHttpError,
   ensureDaemonRunning,
   isDaemonRunning,
+  isDaemonUnreachableMessage,
   loadConfig,
   getDaemonBaseUrl,
   getUserNpub,
   normalizeBaseUrl,
+  printCommandOutput,
   type CommandResponse,
 } from "./utils/daemon-client";
 import {
@@ -88,6 +90,8 @@ import {
   historyStatus,
   isHistoryEntryType,
 } from "./utils/history";
+import { normalizeMintUrl } from "@cashu/coco-core";
+import { decode } from "light-bolt11-decoder";
 import { generateSecretKey, nip19 } from "nostr-tools";
 import { generateMnemonic } from "@scure/bip39";
 import { wordlist } from "@scure/bip39/wordlists/english.js";
@@ -3629,12 +3633,263 @@ program
     await runUsageTui();
   });
 
+interface MintBalance {
+  mintUrl: string;
+  balance: number;
+}
+
+/**
+ * Decode the amount carried by a BOLT-11 invoice into whole sats. Returns
+ * undefined for amountless invoices and anything that is not a decodable
+ * BOLT-11 string.
+ */
+export function parseBolt11AmountSats(invoice: string): number | undefined {
+  try {
+    const decoded = decode(invoice);
+    const amountSection = decoded.sections.find(
+      (section): section is Extract<typeof section, { name: "amount" }> =>
+        section.name === "amount",
+    );
+    if (!amountSection) return undefined;
+    const millisats = Number(amountSection.value);
+    if (!Number.isFinite(millisats) || millisats <= 0) return undefined;
+    return Math.ceil(millisats / 1000);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Match complete wallet refusals only. A pending/unknown outcome can quote an
+ * earlier insufficiency error and must never trigger another payment. Each
+ * pattern is an exact message from the daemon or its wallet libraries:
+ * coco-core ("Not enough proofs to send", "Insufficient proofs to pay melt
+ * quote[ after fees]"), @routstr/sdk ("Insufficient balance: need N sats,
+ * have M sats available.[ Largest mint balance: N sats from <url>]"),
+ * cashu-ts ("Not enough funds available to send/for swap") and offline send.
+ */
+export function isInsufficientSendError(message: string): boolean {
+  return [
+    /^not enough proofs(?: to send)?$/i,
+    /^insufficient balance(?:[.:] need \d+ sats(?:, have \d+ sats available)?(?:\.\s+largest mint balance: \d+ sats from \S+)?\.?)?$/i,
+    /^not enough funds available (?:to send|for swap)$/i,
+    /^insufficient proofs to pay melt quote(?: after fees)?$/i,
+    /^offline send cannot cover \d+ sats without a swap \(\d+ sats available in \d+ proofs\)$/i,
+  ].some((pattern) => pattern.test(message.trim()));
+}
+
+/** Same normalization the daemon applies, tolerating malformed input. */
+function mintKey(mintUrl: string): string {
+  const trimmed = mintUrl.trim();
+  try {
+    return normalizeMintUrl(trimmed);
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Other mints whose spendable balance can cover the amount before fees,
+ * highest balance first (ties by URL so the order is deterministic). When the
+ * amount is unknown (amountless invoice) any positive balance qualifies.
+ */
+export function findAlternativeMints(
+  balances: Record<string, number>,
+  excludedMints: Iterable<string>,
+  requiredAmount?: number,
+): MintBalance[] {
+  if (
+    requiredAmount !== undefined &&
+    (!Number.isFinite(requiredAmount) || requiredAmount <= 0)
+  ) {
+    return [];
+  }
+  const excluded = new Set(Array.from(excludedMints, mintKey));
+  const candidates = new Map<string, MintBalance>();
+  for (const [mintUrl, balance] of Object.entries(balances)) {
+    const key = mintKey(mintUrl);
+    if (excluded.has(key) || !Number.isFinite(balance) || balance <= 0) continue;
+    if (requiredAmount !== undefined && balance < requiredAmount) continue;
+    const existing = candidates.get(key);
+    if (!existing || balance > existing.balance) {
+      candidates.set(key, { mintUrl, balance });
+    }
+  }
+  return [...candidates.values()].sort((a, b) => {
+    if (a.balance !== b.balance) return b.balance - a.balance;
+    return a.mintUrl < b.mintUrl ? -1 : a.mintUrl > b.mintUrl ? 1 : 0;
+  });
+}
+
+interface WalletSendMintOptions {
+  mintUrl?: string;
+  anyMint: boolean;
+  requiredAmount?: number;
+}
+
+async function fetchMintBalanceState(): Promise<{
+  balances: Record<string, number>;
+  defaultMint: string | null;
+} | null> {
+  try {
+    const balanceResult = await callDaemon("/wallet/balance");
+    if (balanceResult.error) return null;
+    const output = balanceResult.output as
+      | { balances?: Record<string, number>; activeMint?: string | null }
+      | undefined;
+    let defaultMint = output?.activeMint ?? null;
+    if (!defaultMint) {
+      const mintsResult = await callDaemon("/wallet/mints");
+      if (!mintsResult.error) {
+        defaultMint =
+          (mintsResult.output as { defaultMint?: string | null } | undefined)
+            ?.defaultMint ?? null;
+      }
+    }
+    return { balances: output?.balances ?? {}, defaultMint };
+  } catch {
+    return null;
+  }
+}
+
+async function confirmAlternativeMint(
+  reason: string,
+  alternatives: MintBalance[],
+  anyMint: boolean,
+): Promise<boolean> {
+  const best = alternatives[0]!;
+  if (anyMint) {
+    console.error(`${reason} Using ${best.mintUrl} (${best.balance} sats).`);
+    return true;
+  }
+  const list = alternatives
+    .map((alt) => `  ${alt.mintUrl} (${alt.balance} sats)`)
+    .join("\n");
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    console.error(
+      `${reason}\nOther mints that may cover the amount (before fees):\n${list}\n` +
+        "Re-run with --any-mint to try them in balance order, or --mint-url <mint> to choose.",
+    );
+    process.exit(1);
+  }
+  const rl = require("readline").createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    const answer = await new Promise<string>((resolve) => {
+      let settled = false;
+      const done = (value: string) => {
+        if (settled) return;
+        settled = true;
+        resolve(value.trim().toLowerCase());
+      };
+      rl.question(
+        `${reason}\nOther mints that may cover the amount (before fees):\n${list}\n` +
+          `Send from ${best.mintUrl} instead? [y/N] `,
+        done,
+      );
+      // Ctrl+D / EOF closes the interface without answering; treat as "no".
+      rl.once("close", () => done(""));
+    });
+    return answer === "y" || answer === "yes";
+  } finally {
+    rl.close();
+  }
+}
+
+async function sendWalletRequest(
+  path: string,
+  baseBody: Record<string, unknown>,
+  options: WalletSendMintOptions,
+): Promise<void> {
+  const explicitMint = options.mintUrl?.trim() || undefined;
+  if (explicitMint && options.anyMint) {
+    console.error("--any-mint cannot be combined with --mint-url");
+    process.exit(1);
+  }
+  await warnIfWalletRecovering();
+
+  let mintUrl = explicitMint;
+  // Fetched once after the active mint refuses the send; one snapshot bounds
+  // retries. Balances exclude swap/melt fees, so each is only a candidate.
+  let alternatives: MintBalance[] | undefined;
+  let attempts = 0;
+  for (;;) {
+    let result: CommandResponse | undefined;
+    let failureMessage: string | undefined;
+    try {
+      await ensureDaemonRunning();
+      attempts += 1;
+      result = await callDaemon(path, {
+        method: "POST",
+        body: mintUrl === undefined ? baseBody : { ...baseBody, mintUrl },
+      });
+      if (result.error) failureMessage = result.error;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (isDaemonUnreachableMessage(message)) {
+        console.error("Daemon is not running and failed to auto-start");
+        process.exit(1);
+      }
+      if (!(error instanceof DaemonHttpError) || error.status !== 500) {
+        console.error(message);
+        process.exit(1);
+      }
+      failureMessage = message;
+    }
+
+    if (failureMessage === undefined && result) {
+      if (result.output !== undefined) printCommandOutput(result.output);
+      return;
+    }
+
+    const failure = failureMessage ?? "Send failed";
+    if (explicitMint || !isInsufficientSendError(failure)) {
+      console.error(failure);
+      process.exit(1);
+    }
+
+    if (alternatives === undefined) {
+      const state = await fetchMintBalanceState();
+      if (!state) {
+        console.error(failure);
+        process.exit(1);
+      }
+      alternatives = findAlternativeMints(
+        state.balances,
+        state.defaultMint ? [state.defaultMint] : [],
+        options.requiredAmount,
+      );
+    }
+    if (!alternatives.length) {
+      console.error(
+        attempts > 1
+          ? `${failure}\nTried every candidate mint; none could cover the send.`
+          : failure,
+      );
+      process.exit(1);
+    }
+    const reason = `${mintUrl ?? "Default mint"} could not cover the send: ${failure}`;
+    if (!(await confirmAlternativeMint(reason, alternatives, options.anyMint))) {
+      console.log("Aborted.");
+      return;
+    }
+    mintUrl = alternatives.shift()!.mintUrl;
+  }
+}
+
 program
   .command("send <target>")
   .description(
     "Shortcut: numbers send Cashu, non-numbers pay a Lightning invoice",
   )
   .option("--mint-url <url>", "Mint URL to use")
+  .option(
+    "-a, --any-mint",
+    "Try other mints in descending balance order on insufficient funds",
+    false,
+  )
   .option(
     "--offline",
     "Send the closest available proofs without a swap; finalize manually",
@@ -3647,24 +3902,33 @@ program
   .action(
     async (
       target: string,
-      options: { mintUrl?: string; offline: boolean; overpayCap?: string | boolean },
+      options: {
+        mintUrl?: string;
+        anyMint: boolean;
+        offline: boolean;
+        overpayCap?: string | boolean;
+      },
     ) => {
-      await warnIfWalletRecovering();
       if (isPositiveIntegerString(target)) {
         const overpayCap = parseOverpayCapOrExit(options.overpayCap);
         if (overpayCap !== undefined && !options.offline) {
           console.error("--overpay-cap requires --offline");
           process.exit(1);
         }
-        await handleDaemonCommand("/wallet/send/cashu", {
-          method: "POST",
-          body: {
-            amount: parsePositiveIntOrExit(target, "amount"),
-            mintUrl: options.mintUrl,
+        const amount = parsePositiveIntOrExit(target, "amount");
+        await sendWalletRequest(
+          "/wallet/send/cashu",
+          {
+            amount,
             offline: options.offline,
             ...(overpayCap !== undefined ? { overpayCap } : {}),
           },
-        });
+          {
+            mintUrl: options.mintUrl,
+            anyMint: options.anyMint,
+            requiredAmount: amount,
+          },
+        );
         return;
       }
       if (options.offline) {
@@ -3676,13 +3940,15 @@ program
         process.exit(1);
       }
 
-      await handleDaemonCommand("/wallet/send/bolt11", {
-        method: "POST",
-        body: {
-          invoice: target,
+      await sendWalletRequest(
+        "/wallet/send/bolt11",
+        { invoice: target },
+        {
           mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: parseBolt11AmountSats(target),
         },
-      });
+      );
     },
   );
 
@@ -4333,6 +4599,11 @@ walletSendCmd
   .description("Create a Cashu token to send")
   .option("--mint-url <url>", "Mint URL to use")
   .option(
+    "-a, --any-mint",
+    "Try other mints in descending balance order on insufficient funds",
+    false,
+  )
+  .option(
     "--offline",
     "Send the closest available proofs without a swap; finalize manually",
     false,
@@ -4344,23 +4615,32 @@ walletSendCmd
   .action(
     async (
       amount: string,
-      options: { mintUrl?: string; offline: boolean; overpayCap?: string | boolean },
+      options: {
+        mintUrl?: string;
+        anyMint: boolean;
+        offline: boolean;
+        overpayCap?: string | boolean;
+      },
     ) => {
-      await warnIfWalletRecovering();
       const overpayCap = parseOverpayCapOrExit(options.overpayCap);
       if (overpayCap !== undefined && !options.offline) {
         console.error("--overpay-cap requires --offline");
         process.exit(1);
       }
-      await handleDaemonCommand("/wallet/send/cashu", {
-        method: "POST",
-        body: {
-          amount: parsePositiveIntOrExit(amount, "amount"),
-          mintUrl: options.mintUrl,
+      const amountValue = parsePositiveIntOrExit(amount, "amount");
+      await sendWalletRequest(
+        "/wallet/send/cashu",
+        {
+          amount: amountValue,
           offline: options.offline,
           ...(overpayCap !== undefined ? { overpayCap } : {}),
         },
-      });
+        {
+          mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: amountValue,
+        },
+      );
     },
   );
 
@@ -4405,16 +4685,27 @@ walletSendCmd
   .command("bolt11 <invoice>")
   .description("Pay a Lightning invoice")
   .option("--mint-url <url>", "Mint URL to use")
-  .action(async (invoice: string, options: { mintUrl?: string }) => {
-    await warnIfWalletRecovering();
-    await handleDaemonCommand("/wallet/send/bolt11", {
-      method: "POST",
-      body: {
-        invoice,
-        mintUrl: options.mintUrl,
-      },
-    });
-  });
+  .option(
+    "-a, --any-mint",
+    "Try other mints in descending balance order on insufficient funds",
+    false,
+  )
+  .action(
+    async (
+      invoice: string,
+      options: { mintUrl?: string; anyMint: boolean },
+    ) => {
+      await sendWalletRequest(
+        "/wallet/send/bolt11",
+        { invoice },
+        {
+          mintUrl: options.mintUrl,
+          anyMint: options.anyMint,
+          requiredAmount: parseBolt11AmountSats(invoice),
+        },
+      );
+    },
+  );
 
 const walletMintsCmd = walletCmd
   .command("mints")
