@@ -10,6 +10,11 @@ describe("parseBolt11AmountSats", () => {
     expect(parseBolt11AmountSats(INVOICE_2000_SATS)).toBe(2000);
   });
 
+  test("leaves amountless invoices to the daemon", () => {
+    // Bech32 fixture with a timestamp and placeholder signature, no amount.
+    expect(parseBolt11AmountSats(`lnbc1${"q".repeat(111)}lvhfca`)).toBeUndefined();
+  });
+
   test("returns undefined for non-invoices", () => {
     expect(parseBolt11AmountSats("not-an-invoice")).toBeUndefined();
     expect(parseBolt11AmountSats("")).toBeUndefined();

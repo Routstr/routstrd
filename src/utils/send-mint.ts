@@ -30,7 +30,7 @@ export function parseBolt11AmountSats(invoice: string): number | undefined {
 
 /**
  * Mints (other than the excluded ones) whose spendable balance can cover the
- * required amount, highest balance first. Ties are broken by mint URL so the
+ * required amount before fees, highest balance first. Ties are broken by mint URL so the
  * choice is deterministic.
  */
 export function findAlternativeMints(
@@ -48,5 +48,8 @@ export function findAlternativeMints(
         balance >= requiredAmount,
     )
     .map(([mintUrl, balance]) => ({ mintUrl, balance }))
-    .sort((a, b) => b.balance - a.balance || a.mintUrl.localeCompare(b.mintUrl));
+    .sort((a, b) => {
+      if (a.balance !== b.balance) return b.balance - a.balance;
+      return a.mintUrl < b.mintUrl ? -1 : a.mintUrl > b.mintUrl ? 1 : 0;
+    });
 }

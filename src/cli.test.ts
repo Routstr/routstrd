@@ -499,6 +499,7 @@ describe("send mint fallback", () => {
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("only has 276 sats");
     expect(result.stderr).toContain("8919 sats");
+    expect(result.stderr).toContain("before fees");
     expect(result.stderr).toContain("--any-mint");
     expect(result.requests.some((request) => request.path === "/wallet/send/bolt11")).toBe(false);
   });
@@ -593,6 +594,69 @@ describe("send mint fallback", () => {
       invoice: INVOICE_2000_SATS,
       mintUrl: ALT_MINT,
     });
+  });
+
+  test("uses /wallet/mints and walks preflight alternatives after swap fees", async () => {
+    const respond = sendResponder({}, (request) =>
+      (request.body as { mintUrl: string }).mintUrl === ALT_MINT
+        ? Response.json({ error: "Not enough funds available for swap" }, { status: 500 })
+        : Response.json({ output: { token: "cashu-token" } }),
+    );
+    const result = await runAgainstProxy(["send", "500", "--any-mint"], (request) => {
+      if (request.path === "/wallet/balance") {
+        return Response.json({ output: { balances: { [ALT_MINT]: 800, [OTHER_MINT]: 500 } } });
+      }
+      if (request.path === "/wallet/mints") {
+        return Response.json({ output: { defaultMint: DEFAULT_MINT } });
+      }
+      return respond(request);
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.requests.filter(r => r.path === "/wallet/send/cashu")
+      .map(r => (r.body as { mintUrl: string }).mintUrl)).toEqual([ALT_MINT, OTHER_MINT]);
+  });
+
+  test("stops after exhausting all mints, including the default, once each", async () => {
+    const attempts: (string | undefined)[] = [];
+    const result = await runAgainstProxy(
+      ["send", INVOICE_2000_SATS, "--any-mint"],
+      sendResponder({ [DEFAULT_MINT]: 2000, [OTHER_MINT]: 2100, [ALT_MINT]: 2200 }, request => {
+        attempts.push((request.body as { mintUrl?: string }).mintUrl);
+        return Response.json({ error: "Insufficient proofs to pay melt quote after fees" }, { status: 500 });
+      }),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(attempts).toEqual([undefined, ALT_MINT, OTHER_MINT]);
+    expect(result.stderr).toContain("after fees");
+  });
+
+  for (const error of [
+    "Payment pending: Not enough proofs to send",
+    "Insufficient balance; payment outcome unknown",
+    "Daemon request timed out",
+  ]) {
+    test(`never retries: ${error}`, async () => {
+      const result = await runAgainstProxy(
+        ["send", INVOICE_2000_SATS, "--any-mint"],
+        sendResponder({ [DEFAULT_MINT]: 2000, [ALT_MINT]: 5000 }, () =>
+          Response.json({ error }, { status: 500 }),
+        ),
+      );
+      expect(result.exitCode).toBe(1);
+      expect(result.requests.filter(r => r.path === "/wallet/send/bolt11")).toHaveLength(1);
+    });
+  }
+
+  test("never switches away from an explicit mint", async () => {
+    const result = await runAgainstProxy(
+      ["send", "500", "--mint-url", ALT_MINT],
+      sendResponder({ [OTHER_MINT]: 5000 }, () =>
+        Response.json({ error: "Not enough funds available to send" }, { status: 500 }),
+      ),
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.requests.filter(r => r.path === "/wallet/send/cashu")).toHaveLength(1);
+    expect(result.requests.some(r => r.path === "/wallet/balance")).toBe(false);
   });
 
   test("rejects combining --any-mint with --mint-url", async () => {

@@ -3634,19 +3634,23 @@ program
     await runUsageTui();
   });
 
-const INSUFFICIENT_SEND_ERROR = /not enough proofs|insufficient balance/i;
+// Match complete wallet refusals only. A pending/unknown outcome can quote
+// an earlier insufficiency error and must never trigger another payment.
+function isInsufficientSendError(message: string): boolean {
+  return [
+    /^not enough proofs(?: to send)?$/i,
+    /^insufficient balance(?:[.:] need \d+ sats(?:, have \d+ sats available)?\.?)?$/i,
+    /^not enough funds available (?:to send|for swap)$/i,
+    /^insufficient proofs to pay melt quote(?: after fees)?$/i,
+    /^offline send cannot cover \d+ sats without a swap \(\d+ sats available in \d+ proofs\)$/i,
+  ].some((pattern) => pattern.test(message.trim()));
+}
 
 interface WalletSendMintOptions {
   mintUrl?: string;
   anyMint: boolean;
   requiredAmount?: number;
 }
-
-type MintChoice =
-  | { kind: "default" }
-  | { kind: "mint"; mintUrl: string }
-  | { kind: "abort" }
-  | { kind: "unavailable"; message: string };
 
 async function fetchMintBalanceState(): Promise<{
   balances: Record<string, number>;
@@ -3673,33 +3677,15 @@ async function fetchMintBalanceState(): Promise<{
   }
 }
 
-async function promptForAlternativeMint(args: {
-  phase: "preflight" | "retry";
-  defaultMint: string;
-  defaultBalance: number;
-  requiredAmount: number;
-  alternatives: MintBalance[];
-}): Promise<boolean> {
-  const lines =
-    args.phase === "preflight"
-      ? [
-          `Default mint ${args.defaultMint} only has ${args.defaultBalance} sats, but ${args.requiredAmount} sats is needed.`,
-        ]
-      : [
-          `Default mint ${args.defaultMint} could not cover a ${args.requiredAmount}-sat send.`,
-        ];
-  if (args.alternatives.length > 1) {
-    lines.push("Mints with enough balance:");
-    for (const alt of args.alternatives) {
-      lines.push(`  ${alt.mintUrl} (${alt.balance} sats)`);
-    }
+async function promptForAlternativeMint(
+  reason: string,
+  alternatives: MintBalance[],
+): Promise<boolean> {
+  const lines = [reason, "Other mints that may cover the amount (before fees):"];
+  for (const alt of alternatives) {
+    lines.push(`  ${alt.mintUrl} (${alt.balance} sats)`);
   }
-  const best = args.alternatives[0]!;
-  lines.push(
-    args.alternatives.length > 1
-      ? `Send from ${best.mintUrl} instead? [y/N] `
-      : `Send from ${best.mintUrl} (${best.balance} sats) instead? [y/N] `,
-  );
+  lines.push(`Send from ${alternatives[0]!.mintUrl} instead? [y/N] `);
   const rl = require("readline").createInterface({
     input: process.stdin,
     output: process.stdout,
@@ -3722,79 +3708,27 @@ async function promptForAlternativeMint(args: {
   }
 }
 
-function unavailableMintMessage(args: {
-  phase: "preflight" | "retry";
-  defaultMint: string;
-  defaultBalance: number;
-  requiredAmount: number;
-  alternatives: MintBalance[];
-}): string {
-  const list = args.alternatives
-    .map((alt) => `${alt.mintUrl} (${alt.balance} sats)`)
-    .join(", ");
-  const lead =
-    args.phase === "preflight"
-      ? `Default mint ${args.defaultMint} only has ${args.defaultBalance} sats, but ${args.requiredAmount} sats is needed.`
-      : `Default mint ${args.defaultMint} could not cover a ${args.requiredAmount}-sat send, but other mints can.`;
-  return (
-    `${lead}\n` +
-    `Other mints with enough balance: ${list}.\n` +
-    "Re-run with --any-mint to use the best one, or --mint-url <mint> to choose."
-  );
-}
-
-async function chooseMintForSend(options: {
-  requiredAmount: number;
-  anyMint: boolean;
-  phase: "preflight" | "retry";
-}): Promise<MintChoice> {
-  const state = await fetchMintBalanceState();
-  if (!state?.defaultMint) return { kind: "default" };
-
-  const { balances, defaultMint } = state;
-  const defaultBalance = balances[defaultMint] ?? 0;
-  if (options.phase === "preflight" && defaultBalance >= options.requiredAmount) {
-    return { kind: "default" };
+async function confirmAlternativeMint(
+  reason: string,
+  alternatives: MintBalance[],
+  anyMint: boolean,
+): Promise<boolean> {
+  if (anyMint) {
+    const best = alternatives[0]!;
+    console.error(`${reason} Using ${best.mintUrl} (${best.balance} sats).`);
+    return true;
   }
-
-  const alternatives = findAlternativeMints(
-    balances,
-    [defaultMint],
-    options.requiredAmount,
-  );
-  if (alternatives.length === 0) return { kind: "default" };
-  const best = alternatives[0]!;
-
-  if (options.anyMint) {
-    console.error(
-      `Using ${best.mintUrl} (${best.balance} sats) instead of ${defaultMint} (${defaultBalance} sats).`,
-    );
-    return { kind: "mint", mintUrl: best.mintUrl };
-  }
-
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
-    return {
-      kind: "unavailable",
-      message: unavailableMintMessage({
-        phase: options.phase,
-        defaultMint,
-        defaultBalance,
-        requiredAmount: options.requiredAmount,
-        alternatives,
-      }),
-    };
+    const list = alternatives
+      .map((alt) => `${alt.mintUrl} (${alt.balance} sats)`)
+      .join(", ");
+    console.error(
+      `${reason}\nOther mints that may cover the amount (before fees): ${list}.\n` +
+        "Re-run with --any-mint to try them in balance order, or --mint-url <mint> to choose.",
+    );
+    process.exit(1);
   }
-
-  const promptArgs = {
-    phase: options.phase,
-    defaultMint,
-    defaultBalance,
-    requiredAmount: options.requiredAmount,
-    alternatives,
-  };
-  return (await promptForAlternativeMint(promptArgs))
-    ? { kind: "mint", mintUrl: best.mintUrl }
-    : { kind: "abort" };
+  return promptForAlternativeMint(reason, alternatives);
 }
 
 function printWalletCommandOutput(output: unknown): void {
@@ -3810,12 +3744,6 @@ function printWalletCommandOutput(output: unknown): void {
   }
 }
 
-/**
- * Send from a wallet route, falling back to another mint when the default
- * mint cannot cover the amount. `--any-mint` picks the best alternative
- * automatically; otherwise a terminal is prompted and non-interactive
- * invocations get the alternative list plus a flag hint.
- */
 async function sendWalletRequest(
   path: string,
   baseBody: Record<string, unknown>,
@@ -3827,31 +3755,32 @@ async function sendWalletRequest(
   }
   await warnIfWalletRecovering();
 
-  const explicitMintUrl = options.mintUrl?.trim()
-    ? options.mintUrl.trim()
-    : undefined;
-  const requiredAmount = options.requiredAmount;
-  let mintUrl = explicitMintUrl;
-
-  if (mintUrl === undefined && requiredAmount !== undefined) {
-    const choice = await chooseMintForSend({
-      requiredAmount,
-      anyMint: options.anyMint,
-      phase: "preflight",
-    });
-    if (choice.kind === "unavailable") {
-      console.error(choice.message);
-      process.exit(1);
+  let mintUrl = options.mintUrl?.trim() || undefined;
+  const { requiredAmount } = options;
+  // One snapshot bounds retries. Balances don't include the cost of the
+  // swap or melt, so even the highest balance is only a candidate.
+  const alternatives: MintBalance[] = [];
+  let reason: string | undefined;
+  if (!mintUrl && requiredAmount !== undefined) {
+    const state = await fetchMintBalanceState();
+    if (state?.defaultMint) {
+      const { balances, defaultMint } = state;
+      alternatives.push(...findAlternativeMints(balances, [defaultMint], requiredAmount));
+      const balance = balances[defaultMint] ?? 0;
+      if (balance < requiredAmount && alternatives.length) {
+        reason = `Default mint ${defaultMint} only has ${balance} sats, but ${requiredAmount} sats are needed.`;
+      }
     }
-    if (choice.kind === "abort") {
-      console.log("Aborted.");
-      return;
-    }
-    if (choice.kind === "mint") mintUrl = choice.mintUrl;
   }
 
-  let retried = false;
   for (;;) {
+    if (reason) {
+      if (!(await confirmAlternativeMint(reason, alternatives, options.anyMint))) {
+        console.log("Aborted.");
+        return;
+      }
+      mintUrl = alternatives.shift()!.mintUrl;
+    }
     let result: CommandResponse | undefined;
     let failureMessage: string | undefined;
     try {
@@ -3870,6 +3799,10 @@ async function sendWalletRequest(
         console.error("Daemon is not running and failed to auto-start");
         process.exit(1);
       }
+      if (!(error instanceof DaemonHttpError) || error.status !== 500) {
+        console.error(message);
+        process.exit(1);
+      }
       failureMessage = message;
     }
 
@@ -3879,37 +3812,11 @@ async function sendWalletRequest(
     }
 
     const failure = failureMessage ?? "Send failed";
-    const canRetry =
-      !retried &&
-      explicitMintUrl === undefined &&
-      mintUrl === undefined &&
-      requiredAmount !== undefined &&
-      INSUFFICIENT_SEND_ERROR.test(failure);
-    if (!canRetry) {
+    if (!alternatives.length || !isInsufficientSendError(failure)) {
       console.error(failure);
       process.exit(1);
     }
-
-    retried = true;
-    const choice = await chooseMintForSend({
-      requiredAmount,
-      anyMint: options.anyMint,
-      phase: "retry",
-    });
-    if (choice.kind === "unavailable") {
-      console.error(choice.message);
-      process.exit(1);
-    }
-    if (choice.kind === "abort") {
-      console.log("Aborted.");
-      return;
-    }
-    if (choice.kind === "mint") {
-      mintUrl = choice.mintUrl;
-      continue;
-    }
-    console.error(failure);
-    process.exit(1);
+    reason = `${mintUrl ?? "Default mint"} could not cover the send: ${failure}`;
   }
 }
 
@@ -3921,7 +3828,7 @@ program
   .option("--mint-url <url>", "Mint URL to use")
   .option(
     "-a, --any-mint",
-    "Use another mint with enough balance if the default mint cannot cover the send",
+    "Try other mints in descending balance order on insufficient funds",
     false,
   )
   .option(
@@ -4634,7 +4541,7 @@ walletSendCmd
   .option("--mint-url <url>", "Mint URL to use")
   .option(
     "-a, --any-mint",
-    "Use another mint with enough balance if the default mint cannot cover the send",
+    "Try other mints in descending balance order on insufficient funds",
     false,
   )
   .option(
@@ -4721,7 +4628,7 @@ walletSendCmd
   .option("--mint-url <url>", "Mint URL to use")
   .option(
     "-a, --any-mint",
-    "Use another mint with enough balance if the default mint cannot cover the send",
+    "Try other mints in descending balance order on insufficient funds",
     false,
   )
   .action(
