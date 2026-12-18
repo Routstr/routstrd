@@ -960,7 +960,7 @@ describe("/keys/api/delete", () => {
       refundClient: { getBalanceManager: () => manager },
     } as never);
     const remove = () => call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}`);
-    return { handler, manager, storage, original, remove };
+    return { handler, manager, storage, store, original, remove };
   }
 
   it("keeps the key and balance until a retry settles the refund", async () => {
@@ -1020,5 +1020,61 @@ describe("/keys/api/delete", () => {
     expect(storage.getApiKey(PROVIDER_A)?.key).toBe("replacement");
     expect(res.status).toBe(502);
     expect(res.json().output).toMatchObject({ baseUrl: original.baseUrl, removed: true, refunded: false });
+  });
+
+  it("--force removes the key when the refund fails and reports a warning", async () => {
+    const { handler, manager, storage } = await setup();
+    manager.refundApiKey = async () => ({ success: false, message: "provider offline" });
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(storage.getApiKey(PROVIDER_A)).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.json().output).toMatchObject({
+      baseUrl: PROVIDER_A,
+      removed: true,
+      refunded: false,
+      forced: true,
+      refundMessage: "provider offline",
+    });
+    expect(res.json().output.message).toContain("--force");
+  });
+
+  it("--force removes the key when no mint is available", async () => {
+    const { handler, storage } = await setup(null);
+    const res = await call(handler, "POST", "/keys/api/delete", {
+      baseUrl: PROVIDER_A,
+      force: true,
+    });
+    expect(storage.getApiKey(PROVIDER_A)).toBeNull();
+    expect(res.status).toBe(200);
+    expect(res.json().output).toMatchObject({
+      removed: true,
+      refunded: false,
+      forced: true,
+      refundMessage: "No mint available to refund to",
+    });
+  });
+
+  it("--force refuses to delete a key with an unresolved refund claim", async () => {
+    const { handler, store, storage, original, manager } = await setup();
+    store.getState().setApiKeys([{ ...original, refundPendingAt: Date.now() }]);
+    manager.refundApiKey = async () => ({ success: false, message: "timed out" });
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(storage.getApiKey(PROVIDER_A)?.key).toBe("original");
+    expect(res.status).toBe(409);
+    expect(res.json().error).toContain("unresolved");
+    expect(res.json().output).toMatchObject({ removed: false, refunded: false, refundPending: true });
+  });
+
+  it("--force never deletes a replacement key", async () => {
+    const { handler, manager, storage } = await setup();
+    manager.refundApiKey = async () => {
+      storage.removeApiKey(PROVIDER_A);
+      storage.setApiKey(PROVIDER_A, "replacement");
+      return { success: false, message: "Refund not confirmed" };
+    };
+    const res = await call(handler, "DELETE", `/keys/api/delete?baseUrl=${PROVIDER_A}&force=true`);
+    expect(storage.getApiKey(PROVIDER_A)?.key).toBe("replacement");
+    expect(res.status).toBe(200);
+    expect(res.json().output).toMatchObject({ removed: true, refunded: false, forced: true });
   });
 });
