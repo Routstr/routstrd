@@ -288,6 +288,26 @@ function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/**
+ * The reason behind a wrapped error. Enclava refusals keep the actual cause in
+ * `cause`, which never reached the log: "identity is not ready" on its own
+ * cannot tell a relay that did not answer from a node that withdrew.
+ */
+function describeCause(error: unknown): string {
+  const reasons: string[] = [];
+  let cause = (error as { cause?: unknown } | undefined)?.cause;
+  for (let depth = 0; cause !== undefined && depth < 4; depth++) {
+    const code = (cause as { code?: unknown })?.code;
+    reasons.push(
+      cause instanceof Error
+        ? `${cause.name}${typeof code === "string" ? ` [${code}]` : ""}: ${cause.message}`
+        : String(cause),
+    );
+    cause = (cause as { cause?: unknown })?.cause;
+  }
+  return reasons.map((reason) => `\n  because: ${reason}`).join("");
+}
+
 function getWalletStateMessage(state: WalletRuntimeState): string {
   switch (state) {
     case "LOCKED":
@@ -3206,7 +3226,7 @@ export function createDaemonRequestHandler(deps: {
       const message = error instanceof Error ? error.message : String(error);
       const nodeRequestId = (error as { nodeRequestId?: unknown })?.nodeRequestId;
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
-      reqLogger.error(`Error: ${message}`);
+      reqLogger.error(`Error: ${message}${describeCause(error)}`);
       const notEligible = isEnclavaNotEligibleError(error);
       const appraisalFailed = isEnclavaPrewriteError(error);
       const topUpUnresolved = isProviderTopUpUnresolvedError(error);
@@ -3243,6 +3263,21 @@ export function createDaemonRequestHandler(deps: {
           error: "Could not obtain a usable TEE proof; no inference was sent on this attempt.",
           error_type: "tee_proof_failed",
           code: error.code,
+        });
+        return;
+      }
+      // The relays did not answer this pass, so the stored listing is unknown
+      // rather than absent: nothing was sent, and the next attempt may succeed.
+      // Until `@routstr/sdk` is pinned to a version that emits this code, compare
+      // as a string so the daemon type-checks against the older union.
+      if (appraisalFailed && (error.code as string) === "ENCLAVA_IDENTITY_UNCONFIRMED") {
+        res.setHeader("retry-after", "5");
+        sendJson(res, 503, {
+          error: "TEE provider identity could not be re-confirmed at the relays; nothing was sent.",
+          error_type: "tee_identity_unconfirmed",
+          code: error.code,
+          retryable: true,
+          request_id: lifecycle.requestId,
         });
         return;
       }
