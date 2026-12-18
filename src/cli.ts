@@ -90,6 +90,7 @@ import {
 } from "./utils/history";
 import {
   findAlternativeMints,
+  isInsufficientSendError,
   parseBolt11AmountSats,
   type MintBalance,
 } from "./utils/send-mint";
@@ -3634,18 +3635,6 @@ program
     await runUsageTui();
   });
 
-// Match complete wallet refusals only. A pending/unknown outcome can quote
-// an earlier insufficiency error and must never trigger another payment.
-function isInsufficientSendError(message: string): boolean {
-  return [
-    /^not enough proofs(?: to send)?$/i,
-    /^insufficient balance(?:[.:] need \d+ sats(?:, have \d+ sats available)?\.?)?$/i,
-    /^not enough funds available (?:to send|for swap)$/i,
-    /^insufficient proofs to pay melt quote(?: after fees)?$/i,
-    /^offline send cannot cover \d+ sats without a swap \(\d+ sats available in \d+ proofs\)$/i,
-  ].some((pattern) => pattern.test(message.trim()));
-}
-
 interface WalletSendMintOptions {
   mintUrl?: string;
   anyMint: boolean;
@@ -3761,18 +3750,26 @@ async function sendWalletRequest(
   // swap or melt, so even the highest balance is only a candidate.
   const alternatives: MintBalance[] = [];
   let reason: string | undefined;
-  if (!mintUrl && requiredAmount !== undefined) {
+  if (!mintUrl) {
     const state = await fetchMintBalanceState();
     if (state?.defaultMint) {
       const { balances, defaultMint } = state;
-      alternatives.push(...findAlternativeMints(balances, [defaultMint], requiredAmount));
-      const balance = balances[defaultMint] ?? 0;
-      if (balance < requiredAmount && alternatives.length) {
-        reason = `Default mint ${defaultMint} only has ${balance} sats, but ${requiredAmount} sats are needed.`;
+      // For an amountless invoice requiredAmount is undefined: still collect
+      // every funded mint so a known-insufficiency failure can retry, but skip
+      // the preflight switch because we cannot compare balances to an amount.
+      alternatives.push(
+        ...findAlternativeMints(balances, [defaultMint], requiredAmount),
+      );
+      if (requiredAmount !== undefined) {
+        const balance = balances[defaultMint] ?? 0;
+        if (balance < requiredAmount && alternatives.length) {
+          reason = `Default mint ${defaultMint} only has ${balance} sats, but ${requiredAmount} sats are needed.`;
+        }
       }
     }
   }
 
+  let attempts = 0;
   for (;;) {
     if (reason) {
       if (!(await confirmAlternativeMint(reason, alternatives, options.anyMint))) {
@@ -3785,6 +3782,7 @@ async function sendWalletRequest(
     let failureMessage: string | undefined;
     try {
       await ensureDaemonRunning();
+      attempts += 1;
       result = await callDaemon(path, {
         method: "POST",
         body: mintUrl === undefined ? baseBody : { ...baseBody, mintUrl },
@@ -3812,8 +3810,16 @@ async function sendWalletRequest(
     }
 
     const failure = failureMessage ?? "Send failed";
-    if (!alternatives.length || !isInsufficientSendError(failure)) {
+    if (!isInsufficientSendError(failure)) {
       console.error(failure);
+      process.exit(1);
+    }
+    if (!alternatives.length) {
+      console.error(
+        attempts > 1
+          ? `${failure}\nTried every candidate mint; none could cover the send.`
+          : failure,
+      );
       process.exit(1);
     }
     reason = `${mintUrl ?? "Default mint"} could not cover the send: ${failure}`;

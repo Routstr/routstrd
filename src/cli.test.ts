@@ -596,6 +596,35 @@ describe("send mint fallback", () => {
     });
   });
 
+  test("retries an amountless bolt11 invoice across funded mints", async () => {
+    const amountlessInvoice = `lnbc1${"q".repeat(111)}lvhfca`;
+    const result = await runAgainstProxy(
+      ["send", amountlessInvoice, "--any-mint"],
+      sendResponder(
+        {
+          [DEFAULT_MINT]: 100,
+          [ALT_MINT]: 5000,
+          [OTHER_MINT]: 0,
+        },
+        (request) => {
+          if (!(request.body as { mintUrl?: string } | undefined)?.mintUrl) {
+            return Response.json({ error: "Insufficient proofs to pay melt quote" }, { status: 500 });
+          }
+          return Response.json({ output: { message: "Payment sent successfully" } });
+        },
+      ),
+    );
+
+    expect(result.exitCode).toBe(0);
+    const sends = result.requests.filter((request) => request.path === "/wallet/send/bolt11");
+    expect(sends).toHaveLength(2);
+    expect(sends[0]?.body).toEqual({ invoice: amountlessInvoice });
+    expect(sends[1]?.body).toEqual({
+      invoice: amountlessInvoice,
+      mintUrl: ALT_MINT,
+    });
+  });
+
   test("uses /wallet/mints and walks preflight alternatives after swap fees", async () => {
     const respond = sendResponder({}, (request) =>
       (request.body as { mintUrl: string }).mintUrl === ALT_MINT
@@ -628,6 +657,7 @@ describe("send mint fallback", () => {
     expect(result.exitCode).toBe(1);
     expect(attempts).toEqual([undefined, ALT_MINT, OTHER_MINT]);
     expect(result.stderr).toContain("after fees");
+    expect(result.stderr).toContain("Tried every candidate mint");
   });
 
   for (const error of [
@@ -655,8 +685,9 @@ describe("send mint fallback", () => {
       ),
     );
     expect(result.exitCode).toBe(1);
-    expect(result.requests.filter(r => r.path === "/wallet/send/cashu")).toHaveLength(1);
-    expect(result.requests.some(r => r.path === "/wallet/balance")).toBe(false);
+    expect(result.requests.filter((r) => r.path === "/wallet/send/cashu")).toHaveLength(1);
+    expect(result.requests.some((r) => r.path === "/wallet/balance")).toBe(false);
+    expect(result.stderr).not.toContain("Tried every candidate mint");
   });
 
   test("rejects combining --any-mint with --mint-url", async () => {
