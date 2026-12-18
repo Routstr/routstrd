@@ -14,10 +14,12 @@ import {
   DaemonHttpError,
   ensureDaemonRunning,
   isDaemonRunning,
+  isDaemonUnreachableMessage,
   loadConfig,
   getDaemonBaseUrl,
   getUserNpub,
   normalizeBaseUrl,
+  printCommandOutput,
   type CommandResponse,
 } from "./utils/daemon-client";
 import {
@@ -3796,19 +3798,6 @@ async function confirmAlternativeMint(
   }
 }
 
-function printWalletCommandOutput(output: unknown): void {
-  if (typeof output === "string") {
-    console.log(output);
-    return;
-  }
-  try {
-    const formatted = JSON.stringify(output, null, 2);
-    console.log(formatted ?? String(output));
-  } catch {
-    console.log(String(output));
-  }
-}
-
 async function sendWalletRequest(
   path: string,
   baseBody: Record<string, unknown>,
@@ -3839,10 +3828,7 @@ async function sendWalletRequest(
       if (result.error) failureMessage = result.error;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      if (
-        message.includes("fetch failed") ||
-        message.includes("Connection refused")
-      ) {
+      if (isDaemonUnreachableMessage(message)) {
         console.error("Daemon is not running and failed to auto-start");
         process.exit(1);
       }
@@ -3854,7 +3840,7 @@ async function sendWalletRequest(
     }
 
     if (failureMessage === undefined && result) {
-      if (result.output !== undefined) printWalletCommandOutput(result.output);
+      if (result.output !== undefined) printCommandOutput(result.output);
       return;
     }
 
