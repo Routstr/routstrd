@@ -7,6 +7,10 @@ import { logger } from "../../utils/logger";
 import { withTimeout } from "../../utils/with-timeout";
 import type { WalletClient } from "./wallet-client";
 import { startAutoRefillLoop, type AutoRefillConfig } from "./auto-refill";
+import type {
+  Bolt11PaymentResult,
+  SendBolt11Options,
+} from "./send-bolt11";
 
 /**
  * NWC reads (get_info/get_balance) should answer in a couple of seconds. If
@@ -476,6 +480,30 @@ export async function createWalletAdapter(
         secrets.map((secret) => ({ id: "", secret })),
       );
     },
+    // The SDK's `WalletAdapter.sendBolt11?` member: pay a BOLT11 as a Cashu melt
+    // and report the melt outcome (paid / pending / failed). Omitted when the
+    // wallet client cannot report melt state, so the SDK treats Lightning
+    // funding as unavailable rather than guessing success.
+    ...(typeof client.sendBolt11Detailed === "function"
+      ? {
+          sendBolt11(
+            invoice: string,
+            options?: SendBolt11Options,
+          ): Promise<Bolt11PaymentResult> {
+            const detailed = client.sendBolt11Detailed!;
+            const mintUrl = options?.mintUrl ?? activeMintUrl ?? undefined;
+            return detailed.call(client, invoice, {
+              ...(mintUrl !== undefined ? { mintUrl } : {}),
+              ...(options?.maxFee !== undefined
+                ? { maxFee: options.maxFee }
+                : {}),
+              ...(options?.expectedAmountSats !== undefined
+                ? { expectedAmountSats: options.expectedAmountSats }
+                : {}),
+            });
+          },
+        }
+      : {}),
   };
 
   // ── Auto-refill setup ────────────────────────────────────────

@@ -15,7 +15,7 @@ For team-based routing, see [routstrd-auth](https://github.com/Routstr/routstrd-
 - **Daemon Mode**: Run routstrd as a background HTTP server
 - **Wallet Integration**: In-process Cashu wallet, with Lightning, NWC, and NPC support
 - **Provider Routing**: Automatically discovers and routes requests to available providers
-- **Image Generation**: `routstrd image` prompts the catalogue's image models (Kling, Seedream, Recraft, …) and writes the result to disk
+- **Image Generation**: `routstrd image` prompts the catalogue's image models (Kling, Seedream, Recraft, …), ranked by the curated recommendation list, and writes the result to disk
 - **Config Management**: Stores configuration in `~/.routstrd/`
 
 ## Requirements
@@ -205,8 +205,8 @@ models use `POST /v1/images/generations` — a chat request to one is rejected �
 and are listed by `--list` rather than by `models`, which shows the curated
 routstr21 set:
 ```sh
-routstrd image --list                    # image models and sats per image
-routstrd image "a red apple on a table"  # cheapest text->image model by default
+routstrd image --list                    # image models, recommended first, with sats per image
+routstrd image "a red apple on a table"  # first recommended text->image model by default
 routstrd image "a wide scene" -m kling-v4-text-to-image -s 1536x1024 -o scene.png
 routstrd image "a simple blue circle" --json
 ```
@@ -470,8 +470,10 @@ The model catalog, as rendered by `routstrd models`: `{ output: { models, catalo
 By default this is the curated routstr21 list from Nostr. `?all=true` (the
 CLI's `--all`) returns every model the enabled providers advertise instead.
 The `catalog` field identifies the returned list (`routstr21` or `available`).
-Both catalogs come from the same cached cheapest-per-model aggregation, so a
-model listed in both has the same id, name and context length either way;
+Both catalogs come from the same cached aggregation, which picks the most
+thoroughly described copy of a multi-node model and the cheapest among equally
+described copies, so a model listed in both has the same id, name and context
+length either way;
 `?refresh=true` forces a live refresh first and combines with `all`.
 
 #### Cooldowns
@@ -522,6 +524,40 @@ anything else is a `400` rather than a silent disable. Both verbs return the
 live value (`autoModelPath`) and the value on disk (`configured`): they differ
 only when `config.json` was edited by hand, which still needs a restart to take
 effect. Manage it with `routstrd models auto-model-path`.
+
+#### Wallet Lightning payment (SDK adapter)
+```
+POST /wallet/send/bolt11
+```
+
+Request body:
+```json
+{ "invoice": "lnbc1...", "mintUrl": "https://mint.example" }
+```
+
+`mintUrl` is optional (the wallet's default mint is used otherwise). The HTTP
+route keeps its existing `{ "output": { "message", "invoice", "mintUrl" } }`
+response shape (the legacy string `sendBolt11` path is unchanged).
+
+The Routstr SDK `WalletAdapter` built by `createWalletAdapter()` (see
+`src/daemon/wallet/index.ts`) also exposes the optional
+`sendBolt11(invoice, options?: { mintUrl?: string; maxFee?: number;
+expectedAmountSats?: number })` member expected by the SDK's
+`LightningFunding` coordinator. It pays the BOLT11 as a single Cashu NUT-05
+melt and returns the SDK outcome union (`{ state: "paid" | "pending" |
+"failed", ... }`, with `quoteId`, `mintUrl`, `amount`, `unit`, effective
+`feePaid`, NUT-08 `changeAmount`, optional `preimage`, and the coco
+`operationId`). `pending` means the quote is `PENDING`, the outcome is unknown,
+or a pre-melt refusal could not confirm proof release (never success, never
+retried); `failed` means the quote ended `UNPAID` and proofs were reclaimed.
+It throws only for pre-melt refusals: no trusted mint available, a quote whose
+mint amount (in sats) does not match `expectedAmountSats`, or a quote whose
+`fee_reserve` (converted to sats) exceeds `maxFee`. A prepared quote is
+canceled before throwing; if cancellation fails, the operation is reloaded and
+an unconfirmed state is reported as `pending` rather than a definitive failure.
+The pinned `@routstr/sdk@0.6.3` does not yet declare this member or export
+`Bolt11PaymentResult`; the local shape lives in
+`src/daemon/wallet/send-bolt11.ts` and lines up once the SDK pin moves.
 
 #### Route Request
 ```

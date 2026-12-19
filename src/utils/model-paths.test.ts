@@ -464,25 +464,51 @@ describe("automatic candidate rendering", () => {
     expect(text.match(/upstream route/g)).toHaveLength(1);
     for (const [index, row] of rows.entries()) {
       const routeLabel = ["[first]", "[second]", "[third]"][index]!;
+      const node = ["b.example", "a.example", "b.example"][index]!;
       expect(row.indexOf(routeLabel)).toBeLessThan(row.indexOf(`${index + 1}.00`));
-      expect(row.indexOf(`${index + 1}.00`)).toBeLessThan(row.indexOf("(https://"));
+      expect(row.indexOf(`${index + 1}.00`)).toBeLessThan(row.indexOf(node));
     }
-    expect(rows[0]).toContain("(https://b.example/)");
-    expect(rows[2]).toContain("(https://b.example/)");
+    expect(rows[0]).toContain("b.example");
+    expect(rows[0]).not.toContain("https://");
+    expect(rows[0]).not.toMatch(/b\.example\//);
+    expect(rows[2]).toContain("b.example");
     expect(text).not.toContain("cheapest route");
     expect(text).not.toContain("[pin]");
   });
 
-  it("preserves repeated upstreams and distinguishing node ports without printing URL secrets", () => {
+  it("collapses the same upstream route across nodes into one row with paired costs and nodes", () => {
     const same = { ...route({ upstream: "https://openrouter.ai/api/v1", endpoint: "cloudflare" }), cost: 4.33 };
     const text = formatModelPaths({ id: "m", nodes: [], skipped: [], candidates: [
-      { baseUrl: "https://user:secret@node.example:8443/v1?token=secret", route: same },
-      { baseUrl: "https://node.example:9443/v1", route: same },
+      { baseUrl: "https://user:secret@node.example:8443/v1?token=secret", route: { ...same, cost: 4.33 } },
+      { baseUrl: "https://node.example:9443/v1", route: { ...same, cost: 5.5 } },
     ] });
-    expect(text.match(/openrouter.ai\/api\/v1 \[cloudflare\]/g)).toHaveLength(2);
-    expect(text).toContain("(https://node.example:8443/v1)");
-    expect(text).toContain("(https://node.example:9443/v1)");
+    expect(text.match(/openrouter.ai\/api\/v1 \[cloudflare\]/g)).toHaveLength(1);
+    const rows = text.split("\n").filter(line => /^\s+1–2\s/.test(line));
+    expect(rows).toHaveLength(1);
+    const row = rows[0]!;
+    expect(row).toContain("4.33 / 5.50");
+    expect(row.indexOf("node.example:8443/v1")).toBeLessThan(row.indexOf("node.example:9443/v1"));
+    expect(row).toContain("node.example:8443/v1, node.example:9443/v1");
+    expect(row).not.toContain("https://");
     expect(text).not.toContain("secret");
+  });
+
+  it("keeps collapsed route costs and nodes aligned when SDK ranks are non-contiguous", () => {
+    const fireworks = route({ upstream: "https://openrouter.ai/api/v1", endpoint: "fireworks" });
+    const deepseek = route({ upstream: "https://openrouter.ai/api/v1", endpoint: "deepseek" });
+    const text = formatModelPaths({ id: "m", nodes: [], skipped: [], candidates: [
+      { baseUrl: "https://one.example/", route: { ...fireworks, cost: 7.1 } },
+      { baseUrl: "https://two.example/", route: { ...deepseek, cost: 14.2 } },
+      { baseUrl: "https://three.example/", route: { ...fireworks, cost: 7.3 } },
+    ] });
+    const rows = text.split("\n").filter(line => /^\s+(1, 3|2)\s/.test(line));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toContain("1, 3");
+    expect(rows[0]).toContain("7.10 / 7.30");
+    expect(rows[0]).toContain("one.example, three.example");
+    expect(rows[1]).toContain("2");
+    expect(rows[1]).toContain("14.20");
+    expect(rows[1]).toContain("two.example");
   });
 
   it("explains empty routing modes rather than silently hiding inventory", () => {

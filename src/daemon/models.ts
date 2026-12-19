@@ -12,9 +12,11 @@ import {
   parseModelPathDocument,
   type ModelPathPolicySource,
   type ModelPathWhitelist,
+  type ImageModelCuration,
   type MintDiscovery,
   type Model,
   type ModelProviderPrice,
+  type ModelReasoning,
   type ModelSatsPricing,
   WARM_COST_BASKET,
   type NodeModelPaths,
@@ -41,6 +43,51 @@ export type ModelWithProviders = ExposedModel & {
   /** Disabled nodes kept out of `providers`; the CLI's `--all` shows them. */
   hiddenProviders: number;
 };
+
+/**
+ * A cached provider model as the catalog aggregation reads it: the metadata
+ * the daemon exposes plus the fields only the provider cache carries.
+ */
+type PricedModel = ExposedModel & {
+  sats_pricing?: ModelSatsPricing;
+  reasoning?: ModelReasoning | null;
+  top_provider?: { context_length?: number; max_completion_tokens?: number };
+};
+
+/**
+ * How much of the metadata an integration reads a catalog entry carries, in
+ * the order that costs a client the most when missing. Higher is richer.
+ *
+ * Two nodes serving the same model id do not always describe it equally: one
+ * may publish a bare entry with no `reasoning` and a conservative context
+ * window while others publish the effort allowlist and the real limits.
+ * Whichever entry wins the aggregation becomes the entry every client
+ * integration projects (pi's `thinkingLevelMap`, OpenCode's reasoning
+ * variants, context windows), so a sparse winner silently erases capabilities
+ * the model has.
+ */
+type MetadataRichness = {
+  /** `reasoning` published (effort allowlist or map, not merely mandatory). */
+  reasoning: number;
+  maxCompletionTokens: number;
+  contextLength: number;
+};
+
+const metadataRichness = (model: PricedModel): MetadataRichness => ({
+  reasoning: model.reasoning
+    ? model.reasoning.effort_map || model.reasoning.supported_efforts?.length
+      ? 2
+      : 1
+    : 0,
+  maxCompletionTokens: model.top_provider?.max_completion_tokens ?? 0,
+  contextLength: model.context_length ?? 0,
+});
+
+/** Positive when `left` describes the model more completely than `right`. */
+const compareRichness = (left: MetadataRichness, right: MetadataRichness): number =>
+  left.reasoning - right.reasoning ||
+  left.maxCompletionTokens - right.maxCompletionTokens ||
+  left.contextLength - right.contextLength;
 
 /** Per-model path lookup, injectable so tests never touch the network. */
 export type NodeModelPathsFetcher = typeof getNodeModelPathsForModel;
@@ -111,25 +158,28 @@ export function createModelService(
     url.endsWith("/") ? url : `${url}/`;
 
   /**
-   * The cheapest priced entry per canonical id across the cached providers:
-   * the same cheapest-per-model view as ModelManager.fetchModels, but built
-   * exclusively from the persisted cache. Model-list reads must not wait for
-   * unavailable providers; explicit and scheduled refreshes own network I/O.
+   * The most thoroughly described entry per canonical id across the cached
+   * providers, cheapest among equals: built exclusively from the persisted
+   * cache, because model-list reads must not wait for unavailable providers —
+   * explicit and scheduled refreshes own network I/O.
    *
-   * "Cheapest" is the warm basket (`warmCost`), the key routing ranks on, so
-   * the catalog entry that describes a model is the one whose node routes
-   * would pick — not the node with the lowest completion rate, which a warm
-   * session never pays in full.
+   * {@link compareRichness} decides first: a node that publishes reasoning or
+   * a completion limit wins over one that does not, even at a higher price.
+   * The catalog price is a label, not what a request is billed (routing prices
+   * each attempt from its own node), so letting a cheap bare entry erase the
+   * model's advertised capabilities costs every client those capabilities for
+   * the sake of a price nothing routes on.
+   *
+   * Equal metadata falls back to the warm basket (`warmCost`), the key routing
+   * ranks on, so between equally-described nodes the catalog entry is the one
+   * whose node routes would pick — not the node with the lowest completion
+   * rate, which a warm session never pays in full.
    *
    * One aggregation feeds both views (`getRoutstr21Models` and
    * `getAvailableModels`), so "the entry describing a model" cannot mean two
    * different things depending on which command asked.
    */
-  const cheapestModelPerId = (): Map<string, ExposedModel & { sats_pricing?: ModelSatsPricing }> => {
-    type PricedModel = ExposedModel & {
-      sats_pricing?: ModelSatsPricing;
-    };
-
+  const bestDescribedModelPerId = (): Map<string, ExposedModel & { sats_pricing?: ModelSatsPricing }> => {
     const cachedByProvider = modelManager.getAllCachedModels();
     const currentProviders = new Set(
       modelManager.getBaseUrls().map(normalizeBaseUrl),
@@ -163,11 +213,21 @@ export function createModelService(
         // mapped variant id or alias fold into one aggregate entry.
         const canonicalId = canonicalIdForModel(model as Model);
         const existing = bestById.get(canonicalId);
+        if (!existing) {
+          bestById.set(canonicalId, model);
+          continue;
+        }
+        const richness = metadataRichness(model);
+        const existingRichness = metadataRichness(existing);
+        const richer = compareRichness(richness, existingRichness);
+        if (richer > 0) {
+          bestById.set(canonicalId, model);
+          continue;
+        }
+        if (richer < 0) continue;
         const cost = warmCost(model.sats_pricing) ?? Number.POSITIVE_INFINITY;
-        const existingCost = existing
-          ? warmCost(existing.sats_pricing) ?? Number.POSITIVE_INFINITY
-          : Number.POSITIVE_INFINITY;
-        if (!existing || cost < existingCost) {
+        const existingCost = warmCost(existing.sats_pricing) ?? Number.POSITIVE_INFINITY;
+        if (cost < existingCost) {
           bestById.set(canonicalId, model);
         }
       }
@@ -181,7 +241,7 @@ export function createModelService(
    * resolved against the aggregated provider models (never the network).
    */
   const getCachedModels = (): ExposedModel[] => [
-    ...cheapestModelPerId().values(),
+    ...bestDescribedModelPerId().values(),
   ];
 
   const ensureProvidersBootstrapped = (): Promise<void> => {
@@ -339,17 +399,41 @@ export function createModelService(
     forceRefresh = false,
     refreshExpired = false,
   ): Promise<ExposedModel[]> => {
-    let bestById = cheapestModelPerId();
+    let bestById = bestDescribedModelPerId();
     // A cold pass can publish some provider results before it finishes.
     if (
       modelPopulationStartedCold || forceRefresh || refreshExpired || bestById.size === 0
     ) {
       await getRoutstr21Models(forceRefresh, refreshExpired);
-      bestById = cheapestModelPerId();
+      bestById = bestDescribedModelPerId();
     }
     return [...bestById]
       .sort(([left], [right]) => left.localeCompare(right))
       .map(([canonicalId, model]) => ({ ...model, id: canonicalId }));
+  };
+
+  /**
+   * The curated image-model recommendation list (kind 38423,
+   * `d = routstr-image-models`): recommended image-model ids, best first, and
+   * the groups that label them.
+   *
+   * The list ranks the image catalogue for clients (`routstrd image --list`
+   * and its default pick) and never restricts it: every image model an enabled
+   * provider serves stays requestable. Like the other model-list reads this is
+   * cache-only — the scheduled `refreshNostrEvents()` pass owns relay I/O and
+   * the SDK persists the accepted snapshot. A curation failure is not a
+   * catalogue failure, so an unreachable list degrades to empty and the
+   * caller falls back to price ordering.
+   */
+  const getImageModelCuration = async (
+    forceRefresh = false,
+  ): Promise<ImageModelCuration> => {
+    try {
+      return await modelManager.fetchImageModelCuration(forceRefresh);
+    } catch (error) {
+      logger.debug("Image model curation unavailable:", error);
+      return { models: [], groups: [] };
+    }
   };
 
   /**
@@ -794,6 +878,15 @@ export function createModelService(
     const routstr21ModelIds = await modelManager.fetchRoutstr21Models(true);
     console.log(`Fetched ${routstr21ModelIds.length} routstr21 model IDs from Nostr`);
 
+    // Force-refresh curated image-model recommendations from Nostr (kind 38423,
+    // `d = routstr-image-models`). A separate address from the chat catalogue.
+    // Read through the degrading wrapper: curation is optional metadata, so a
+    // failure must not abort the rest of the refresh.
+    const imageCuration = await getImageModelCuration(true);
+    console.log(
+      `Fetched ${imageCuration.models.length} recommended image model(s) from Nostr`,
+    );
+
     // Force-refresh models from all providers
     const models = await modelManager.fetchModels(providers, true);
     console.log(`Fetched ${models.length} models from ${providers.length} providers`);
@@ -883,6 +976,7 @@ export function createModelService(
     ensureProvidersBootstrapped,
     getRoutstr21Models,
     getAvailableModels,
+    getImageModelCuration,
     getModelProviders,
     getModelPaths,
     getModelPathPolicySource,

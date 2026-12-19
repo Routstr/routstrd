@@ -20,9 +20,10 @@ import {
   isInsufficientBalanceError,
   isProviderTopUpUnresolvedError,
   ProviderManager,
+  formatModelPathWarmSummary,
   type RefundResult,
 } from "@routstr/sdk/bun";
-import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger } from "@routstr/sdk/bun";
+import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger, ImageModelCuration } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
@@ -117,6 +118,12 @@ type DaemonDeps = {
    * keep working; absent, the route falls back to the curated view.
    */
   getAvailableModels?: (forceRefresh?: boolean) => Promise<any[]>;
+  /**
+   * Curated image-model recommendations (kind 38423, `d = routstr-image-models`).
+   * Optional so existing callers and test doubles keep working; absent,
+   * `GET /models` omits the field and clients fall back to price ordering.
+   */
+  getImageModelCuration?: (forceRefresh?: boolean) => Promise<ImageModelCuration>;
   getModelProviders: (
     modelId: string,
     includeDisabled?: boolean,
@@ -288,6 +295,26 @@ function sendJson(
 
 function toErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * The reason behind a wrapped error. Enclava refusals keep the actual cause in
+ * `cause`, which never reached the log: "identity is not ready" on its own
+ * cannot tell a relay that did not answer from a node that withdrew.
+ */
+function describeCause(error: unknown): string {
+  const reasons: string[] = [];
+  let cause = (error as { cause?: unknown } | undefined)?.cause;
+  for (let depth = 0; cause !== undefined && depth < 4; depth++) {
+    const code = (cause as { code?: unknown })?.code;
+    reasons.push(
+      cause instanceof Error
+        ? `${cause.name}${typeof code === "string" ? ` [${code}]` : ""}: ${cause.message}`
+        : String(cause),
+    );
+    cause = (cause as { cause?: unknown })?.cause;
+  }
+  return reasons.map((reason) => `\n  because: ${reason}`).join("");
 }
 
 function getWalletStateMessage(state: WalletRuntimeState): string {
@@ -760,6 +787,8 @@ export function createDaemonRequestHandler(deps: {
     models: Record<string, unknown>,
     options?: { merge?: boolean; remove?: readonly string[] },
   ) => Promise<unknown>;
+  /** Curated image-model recommendations (kind 38423). Optional; see DaemonDeps. */
+  getImageModelCuration?: (forceRefresh?: boolean) => Promise<ImageModelCuration>;
   refreshProvidersAndModels: () => Promise<void>;
   mode?: "xcashu" | "apikeys";
   /**
@@ -1576,10 +1605,25 @@ export function createDaemonRequestHandler(deps: {
           }
 
           const config = await loadDaemonConfig();
+          const wasEnabled = settings.autoModelPath;
           config.autoModelPath = enabled;
           // Persist first: a write that throws must not change how we route.
           saveDaemonConfig(config);
           settings.autoModelPath = enabled;
+          if (enabled && !wasEnabled) {
+            // Warm the lookup cache off the request path: enabling the setting
+            // must not make the next request pay a cold ranking budget. Start
+            // the call inside a promise chain so a synchronous throw is
+            // reported instead of failing the toggle after it has persisted.
+            void Promise.resolve()
+              .then(() => deps.providerManager.warmModelPathCaches())
+              .then((results) => {
+                logger.log(`[auto-model-path] ${formatModelPathWarmSummary(results)}`);
+              })
+              .catch((error) => {
+                logger.error("[auto-model-path] Model-path warm failed:", error);
+              });
+          }
 
           return {
             output: {
@@ -1691,8 +1735,18 @@ export function createDaemonRequestHandler(deps: {
         const models = available
           ? await available(forceRefresh)
           : await deps.getRoutstr21Models(forceRefresh);
+        // Image recommendations travel with the catalogue so `routstrd image`
+        // needs no second request; absent means no curation source was wired
+        // and the client orders by price instead.
+        const imageCuration = deps.getImageModelCuration
+          ? await deps.getImageModelCuration(forceRefresh)
+          : undefined;
         sendJson(res, 200, {
-          output: { models, catalog: available ? "available" : "routstr21" },
+          output: {
+            models,
+            catalog: available ? "available" : "routstr21",
+            ...(imageCuration ? { imageCuration } : {}),
+          },
         });
       } catch (error) {
         sendJson(res, 500, { error: toErrorMessage(error) });
@@ -3268,7 +3322,7 @@ export function createDaemonRequestHandler(deps: {
       const message = error instanceof Error ? error.message : String(error);
       const nodeRequestId = (error as { nodeRequestId?: unknown })?.nodeRequestId;
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
-      reqLogger.error(`Error: ${message}`);
+      reqLogger.error(`Error: ${message}${describeCause(error)}`);
       const notEligible = isEnclavaNotEligibleError(error);
       const appraisalFailed = isEnclavaPrewriteError(error);
       const topUpUnresolved = isProviderTopUpUnresolvedError(error);
@@ -3300,6 +3354,29 @@ export function createDaemonRequestHandler(deps: {
         return;
       }
 
+      if (appraisalFailed && error.code.startsWith("ENCLAVA_PROOF_")) {
+        sendJson(res, 502, {
+          error: "Could not obtain a usable TEE proof; no inference was sent on this attempt.",
+          error_type: "tee_proof_failed",
+          code: error.code,
+        });
+        return;
+      }
+      // The relays did not answer this pass, so the stored listing is unknown
+      // rather than absent: nothing was sent, and the next attempt may succeed.
+      // Until `@routstr/sdk` is pinned to a version that emits this code, compare
+      // as a string so the daemon type-checks against the older union.
+      if (appraisalFailed && (error.code as string) === "ENCLAVA_IDENTITY_UNCONFIRMED") {
+        res.setHeader("retry-after", "5");
+        sendJson(res, 503, {
+          error: "TEE provider identity could not be re-confirmed at the relays; nothing was sent.",
+          error_type: "tee_identity_unconfirmed",
+          code: error.code,
+          retryable: true,
+          request_id: lifecycle.requestId,
+        });
+        return;
+      }
       if (appraisalFailed) {
         sendJson(res, 502, {
           error: "TEE appraisal failed; this request sent nothing on the failed provider operation.",

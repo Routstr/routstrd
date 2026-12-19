@@ -74,4 +74,16 @@ describe("auto model path settings endpoint", () => {
     expect(out).toContain("SCENARIO-OK");
     expect(code).toBe(0);
   });
+
+  test("warms the model-path caches only on an off -> on transition", () => {
+    const { code, out } = runScenario("warm-on-enable-transition");
+    expect(out).toContain("SCENARIO-OK");
+    expect(code).toBe(0);
+  });
+
+  test("a failing warm pass does not fail the persisted toggle", () => {
+    const { code, out } = runScenario("warm-failure-keeps-toggle-ok");
+    expect(out).toContain("SCENARIO-OK");
+    expect(code).toBe(0);
+  });
 });

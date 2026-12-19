@@ -107,8 +107,9 @@ listing to every model the enabled providers serve.
 
 With no `--model`, the command lists the curated routstr21 model ids. `--all`
 replaces that list with the whole catalog the enabled providers advertise — the
-same cheapest-per-model aggregation, so a model that appears in both lists has
-the same name, context length and id in either. Models outside the routstr21
+same most-complete-metadata aggregation (cheapest among equally described
+nodes), so a model that appears in both lists has the same name, context length
+and id in either. Models outside the routstr21
 list are not guaranteed routable: the curated list is the set requests are
 meant to use, and the extra rows are what the nodes publish. Both views come
 from the daemon's model cache, so `--all` costs no extra network I/O; a cold
@@ -192,9 +193,17 @@ daemon's `/v1/models` list (the curated routstr21 set) even though they route,
 so the catalogue here is `GET /models?all=true` — the same provider inventory
 `routstrd models --all` prints.
 
+The same response carries the curated `imageCuration` recommendation list
+(kind 38423, `d = routstr-image-models`). It ranks the catalogue: `--list`
+prints recommended models first, in the curation's order with their group
+label, then the rest by price, and a bare prompt calls the first recommended
+text-to-image model that is served (cheapest when no curation is available).
+It never restricts anything — every image model in the inventory stays
+callable with `--model`.
+
 | Option | Default | Description |
 |--------|---------|-------------|
-| `-m, --model <id>` | cheapest prompt-only model | Image model to call |
+| `-m, --model <id>` | first recommended prompt-only model, else cheapest | Image model to call |
 | `-n, --count <number>` | 1 | Images to generate (max 10; `n` is sent only above 1) |
 | `-s, --size <spec>` | model default | `1024x1024` (pixels) or `1K`/`2K`/`4K` (tier); always sent as `size` |
 | `-r, --ratio <ratio>` | model default | Aspect ratio such as `16:9`, sent as `aspect_ratio` |
@@ -710,7 +719,13 @@ and `https://mint.cubabitcoin.org`. `https://mint.minibits.cash/Bitcoin` is the
 default mint, and the default is used when a wallet command does not include
 `--mint-url`. An existing wallet keeps whatever default it already has; the
 shipped mints are only added as trusted, never as the default. Use
-`routstrd wallet mints add <url>` to trust another mint.
+`routstrd wallet mints add <url>` to trust another mint. Receiving a Cashu
+token automatically trusts its HTTPS mint unless the URL contains credentials,
+a local hostname or a private or reserved IP address, or the hostname resolves
+to a private or reserved address. The DNS check is best-effort (no pinning) and
+redirects are not inspected. A failed mint fetch leaves the token retryable; a
+mint that answers with an HTTP error or invalid data is refused instead. If
+receive preparation fails, the wallet rolls back new trust.
 
 ### `routstrd send <target>` / `routstrd receive <value>`
 
@@ -757,7 +772,7 @@ Clear stuck pending/in-flight wallet operations.
 
 ### `routstrd wallet receive cashu <token>`
 
-Receive funds via a Cashu token.
+Receive funds via a Cashu token. Eligible mints are trusted automatically.
 
 ### `routstrd wallet receive bolt11 <amount>`
 
@@ -893,8 +908,9 @@ The model catalog, as rendered by `routstrd models`. Returns
 `?all=true` (the CLI's `--all`) returns every model the enabled providers
 advertise instead of only the curated routstr21 ids.
 The `catalog` field identifies the returned list (`routstr21` or `available`).
-Both catalogs use the same cached, cheapest-per-model aggregation, so a model
-present in both is described identically in each. `?refresh=true` forces a
+Both catalogs use the same cached, most-complete-metadata aggregation (cheapest
+among equally described nodes), so a model present in both is described
+identically in each. `?refresh=true` forces a
 live refresh first and combines with `all`.
 
 ### `GET /models/:id/providers`
@@ -993,6 +1009,7 @@ Config file: `~/.routstrd/config.json`
 | `relays` | string[] | — | Nostr relays to use for discovery |
 | `routstrPubkey` | string | — | Override the Routstr announcement pubkey |
 | `routstrModelsPubkey` | string | — | Override the routstr21 models pubkey |
+| `routstrImageModelsPubkey` | string | — | Override the curated image-model list pubkey (kind 38423, `routstr-image-models`) |
 | `nwc` | object | — | NWC settings (`mode`, `connectionString`, `autoRefill`) |
 | `autoRefresh` | object | `{ enabled: true }` | Scheduled refresh job settings (`enabled`, `intervalMs`) |
 | `requestResponseLogging` | object | — | Request/response log sink settings |

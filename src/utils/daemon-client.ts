@@ -702,6 +702,26 @@ export async function ensureDaemonRunning(): Promise<void> {
   await startDaemonProcess();
 }
 
+export function printCommandOutput(output: unknown): void {
+  if (typeof output === "string") {
+    console.log(output);
+    return;
+  }
+  try {
+    console.log(JSON.stringify(output, null, 2) ?? String(output));
+  } catch {
+    console.log(String(output));
+  }
+}
+
+/** True when a command failed to reach the daemon rather than the daemon answering. */
+export function isDaemonUnreachableMessage(message: string | undefined): boolean {
+  return (
+    message?.includes("fetch failed") === true ||
+    message?.includes("Connection refused") === true
+  );
+}
+
 export async function handleDaemonCommand(
   path: string,
   options: { method?: "GET" | "POST"; body?: object } = {},
@@ -715,26 +735,12 @@ export async function handleDaemonCommand(
       process.exit(1);
     }
 
-    if (result.output !== undefined) {
-      if (typeof result.output === "string") {
-        console.log(result.output);
-      } else {
-        try {
-          const formatted = JSON.stringify(result.output, null, 2);
-          console.log(formatted ?? String(result.output));
-        } catch {
-          console.log(String(result.output));
-        }
-      }
-    }
+    if (result.output !== undefined) printCommandOutput(result.output);
 
     return result;
   } catch (error) {
     const message = (error as Error).message;
-    if (
-      message?.includes("fetch failed") ||
-      message?.includes("Connection refused")
-    ) {
+    if (isDaemonUnreachableMessage(message)) {
       console.error("Daemon is not running and failed to auto-start");
       process.exit(1);
     }

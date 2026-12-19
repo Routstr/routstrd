@@ -216,6 +216,52 @@ describe("inference ingress lifecycle", () => {
     }
   });
 
+  it("maps an unconfirmed TEE identity to a retryable 503, not an appraisal failure", async () => {
+    // The code arrives with the SDK version that distinguishes "the relays did
+    // not answer" from "the node withdrew"; the daemon compiles against the
+    // older union until that pin moves.
+    const error = new EnclavaProviderPrewriteError("ENCLAVA_IDENTITY_UNCONFIRMED" as never, "internal details");
+    const { call } = await fixture({
+      ensureProvidersBootstrapped: async () => {},
+      routeRequests: async () => { throw error; },
+    });
+    const response = await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' });
+    expect(response.status).toBe(503);
+    expect(response.headers.get("retry-after")).toBe("5");
+    const body = await response.json();
+    expect(body).toMatchObject({
+      error_type: "tee_identity_unconfirmed",
+      code: "ENCLAVA_IDENTITY_UNCONFIRMED",
+      retryable: true,
+      error: expect.stringContaining("could not be re-confirmed"),
+    });
+    expect(JSON.stringify(body)).not.toMatch(/internal details/);
+  });
+
+  it("logs the wrapped reason, not only the generic refusal", async () => {
+    const { logger } = await import("../../utils/logger");
+    const lines: string[] = [];
+    const spy = vi.spyOn(logger, "error").mockImplementation((...args: unknown[]) => { lines.push(args.map(String).join(" ")); });
+    const cause = Object.assign(new Error("Enclava provider listing could not be re-confirmed at the relays for https://node.example"), {
+      name: "EnclavaIdentityError", code: "ENCLAVA_IDENTITY_UNCONFIRMED",
+    });
+    const error = new EnclavaProviderPrewriteError(
+      "ENCLAVA_IDENTITY_UNCONFIRMED" as never, "Enclava identity is not ready for https://node.example", cause,
+    );
+    try {
+      const { call } = await fixture({
+        ensureProvidersBootstrapped: async () => {},
+        routeRequests: async () => { throw error; },
+      });
+      await (await call("/v1/chat/completions", { method: "POST", body: '{"model":"model"}' })).text();
+    } finally {
+      spy.mockRestore();
+    }
+    const logged = lines.join("\n");
+    expect(logged).toContain("Enclava identity is not ready for https://node.example");
+    expect(logged).toContain("because: EnclavaIdentityError [ENCLAVA_IDENTITY_UNCONFIRMED]: Enclava provider listing could not be re-confirmed");
+  });
+
   it("keeps a typed insufficient-balance failure actionable (402 + message)", async () => {
     const { call } = await fixture({
       ensureProvidersBootstrapped: async () => {},
@@ -641,6 +687,27 @@ describe("one client carries identity and routing (D3)", () => {
       expect(assertReady).toHaveBeenCalled();
       expect(prime).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
+      expect(upstreamRequests).toEqual([]);
+    } finally { await closeUpstream(); }
+  });
+
+  it("retains a proof timeout through SDK routing, lifecycle redaction and the HTTP response", async () => {
+    const { call, driver, node, upstreamRequests, closeUpstream } = await routedFixture("success", {
+      enclava: (base) => ({ mode: "required", transport: {
+        ...stubTransport(new URL(base).origin, () => async () => {
+          throw new EnclavaProviderPrewriteError("ENCLAVA_PROOF_TIMEOUT", "internal details");
+        }),
+        assertReady: async () => {},
+      } }),
+    });
+    try {
+      const response = await call("/v1/chat/completions", { method: "POST", headers: { "x-routstr-provider": node }, body: chatBody });
+      expect(response.status).toBe(502);
+      const body = await response.json();
+      expect(body).toMatchObject({ error_type: "tee_proof_failed", code: "ENCLAVA_PROOF_TIMEOUT" });
+      const trace = await driver.getTrace(response.headers.get("x-routstr-sdk-request-id")!);
+      expect(trace?.attempts[0]).toMatchObject({ failurePhase: "attestation", errorCode: "ENCLAVA_PROOF_TIMEOUT" });
+      expect(JSON.stringify({ body, trace })).not.toContain("internal details");
       expect(upstreamRequests).toEqual([]);
     } finally { await closeUpstream(); }
   });
