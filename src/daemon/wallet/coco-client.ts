@@ -10,6 +10,7 @@ import { attachMeltOperationStates } from "./history-state";
 import { sendBolt11FromMelt } from "./send-bolt11";
 import {
   Manager,
+  MintFetchError,
   OperationInProgressError,
   getEncodedToken,
   normalizeMintUrl,
@@ -22,6 +23,9 @@ import type {
   Plugin as CocoPlugin,
 } from "@cashu/coco-core";
 import { SqliteRepositories } from "@cashu/coco-sqlite-bun";
+import { BlockList, isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
+import { getTokenMetadata } from "@cashu/cashu-ts";
 import { Database } from "bun:sqlite";
 import { NPCPlugin, type PluginApi as NpcPluginApi } from "coco-cashu-plugin-npc";
 import { privateKeyFromSeedWords } from "nostr-tools/nip06";
@@ -109,6 +113,167 @@ import {
 } from "./offline-send";
 
 export { DEFAULT_MINT_URL, DEFAULT_TRUSTED_MINT_URLS } from "./trusted-mints";
+
+const privateHosts = new BlockList();
+privateHosts.addSubnet("0.0.0.0", 8);
+privateHosts.addSubnet("10.0.0.0", 8);
+privateHosts.addSubnet("100.64.0.0", 10);
+privateHosts.addSubnet("127.0.0.0", 8);
+privateHosts.addSubnet("169.254.0.0", 16);
+privateHosts.addSubnet("172.16.0.0", 12);
+privateHosts.addSubnet("192.168.0.0", 16);
+privateHosts.addSubnet("224.0.0.0", 3);
+privateHosts.addAddress("::", "ipv6");
+privateHosts.addAddress("::1", "ipv6");
+privateHosts.addSubnet("fe80::", 10, "ipv6");
+privateHosts.addSubnet("fc00::", 7, "ipv6");
+
+export interface AutoTrustMintPolicyOptions { allowLoopback?: boolean }
+
+// Syntactic guard for token-supplied URLs, not a DNS or redirect check.
+// Public mints require HTTPS; plaintext HTTP is allowed only for the loopback
+// test hook (an in-process fake mint).
+export function isAutoTrustableMintUrl(
+  mintUrl: string,
+  { allowLoopback = false }: AutoTrustMintPolicyOptions = {},
+): boolean {
+  const url = URL.parse(mintUrl);
+  if (!url || url.username || url.password) return false;
+  if (url.protocol !== "https:" && url.protocol !== "http:") return false;
+  const host = url.hostname.replace(/^\[|\]$|\.$/g, "");
+  const ip = isIP(host);
+  const loopback = ip
+    ? host === "::1" || host.startsWith("127.")
+    : host === "localhost" || host.endsWith(".localhost");
+  if (loopback) return allowLoopback;
+  if (url.protocol !== "https:") return false;
+  if (ip) return !privateHosts.check(host, ip === 6 ? "ipv6" : "ipv4");
+  return host.includes(".") && !/\.(local|internal|lan|home|home\.arpa)$/.test(host);
+}
+
+const RETRYABLE_MINT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRYABLE_NETWORK_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT",
+  "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
+
+function errorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current) && chain.length < 8) {
+    chain.push(current);
+    seen.add(current);
+    if (typeof current !== "object") break;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return chain;
+}
+
+const isMintFetchWrapper = (node: unknown): boolean =>
+  node instanceof Error && (node.name === "MintFetchError" || node.name === "KeysetSyncError");
+
+/**
+ * Whether a failed auto-trust fetch is worth retrying later. The SDK caches a
+ * token for retry only when the error message contains "Failed to fetch mint",
+ * so permanent failures (bad URL, invalid mint response, local persistence
+ * errors) must not be labeled that way.
+ */
+function isRetryableMintFetchFailure(error: unknown): boolean {
+  const chain = errorChain(error);
+  const inner = chain.filter((node) => !isMintFetchWrapper(node));
+  for (const node of inner) {
+    if (!(node instanceof Error)) continue;
+    const status = (node as { status?: unknown }).status;
+    const code = (node as { code?: unknown }).code;
+    if (node.name === "NetworkError" || node.name === "RateLimitError") return true;
+    if (node.name === "HttpResponseError") {
+      if (typeof status === "number") return RETRYABLE_MINT_HTTP_STATUSES.has(status);
+      return true;
+    }
+    if (typeof code === "string") {
+      if (RETRYABLE_NETWORK_CODES.has(code)) return true;
+      if (/^(SQLITE|ERR_INVALID|ERR_ASSERT)/.test(code)) return false;
+    }
+    if (node.name === "SyntaxError" || node.name === "MintOperationError") return false;
+  }
+  const detail = inner
+    .map((node) => (node instanceof Error ? `${node.name}: ${node.message}` : String(node)))
+    .join("\n")
+    .toLowerCase();
+  if (/network|fetch failed|failed to fetch|timed out|timeout|unable to connect|connection (refused|reset)|socket|getaddrinfo|aborted/.test(detail)) {
+    return true;
+  }
+  // Coco's wrapper without a cause still means the fetch itself failed.
+  if (chain.some(isMintFetchWrapper) && inner.length === 0) return true;
+  // Any other MintFetchError/cause we cannot classify is treated as permanent.
+  return false;
+}
+
+function permanentMintTrustError(mintUrl: string, cause: unknown): Error {
+  const inner = errorChain(cause).find(
+    (node) => node instanceof Error && !isMintFetchWrapper(node),
+  );
+  const raw = inner instanceof Error ? inner.message : String(cause);
+  const detail = /failed to fetch mint/i.test(raw)
+    ? inner instanceof Error ? inner.name : "invalid mint response"
+    : raw;
+  return new Error(`Cannot trust mint ${mintUrl}: ${detail}`, { cause });
+}
+
+type MintLookupAnswer = { address: string; family: number };
+type MintLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<MintLookupAnswer[]>;
+
+function isPrivateOrReservedMintAddress(address: string): boolean {
+  const bare = address.replace(/^\[|\]$/g, "");
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(bare);
+  const normalized = mapped ? mapped[1]! : bare;
+  const family = mapped ? 4 : isIP(normalized);
+  if (family !== 4 && family !== 6) return true;
+  return privateHosts.check(normalized, family === 6 ? "ipv6" : "ipv4");
+}
+
+export interface MintDnsPreflightOptions {
+  allowLoopback?: boolean;
+  lookupImpl?: MintLookup;
+}
+
+/**
+ * Best-effort preflight for auto-trusted mints: reject hostnames with any
+ * private/reserved DNS answer before trusting. Transient lookup failures are
+ * left to the mint fetch so they stay retryable. This does not resolve
+ * rebinding or redirects; it only considers URLs selected by auto-trust, never
+ * mints the user added explicitly.
+ */
+export async function assertAutoTrustMintDnsPublic(
+  mintUrl: string,
+  { allowLoopback = false, lookupImpl }: MintDnsPreflightOptions = {},
+): Promise<void> {
+  const url = URL.parse(mintUrl);
+  if (!url) return;
+  const host = url.hostname.replace(/^\[|\]$|\.$/g, "");
+  if (isIP(host) !== 0) return; // isAutoTrustableMintUrl already checked literals.
+  if (allowLoopback && (host === "localhost" || host.endsWith(".localhost"))) return;
+  const resolve = lookupImpl ?? (dnsLookup as unknown as MintLookup);
+  let answers: MintLookupAnswer[];
+  try {
+    answers = await resolve(host, { all: true, verbatim: true });
+  } catch {
+    return; // Let addMint surface a retryable DNS/fetch failure.
+  }
+  for (const answer of answers) {
+    if (isPrivateOrReservedMintAddress(answer.address)) {
+      throw new Error(
+        `Refusing to auto-trust mint ${mintUrl}: host ${host} resolves to private or reserved address ${answer.address}`,
+      );
+    }
+  }
+}
 
 const NPC_DEFAULT_BASE_URL = "https://npubx.cash";
 // NPC's websocket push is best-effort: the connection can drop without the
@@ -727,6 +892,11 @@ export async function reopenFailedMintOperation(
 export interface CreateCocoClientOptions {
   /** Per-operation startup receive observation budget; does not cancel the refresh. */
   startupReceiveTimeoutMs?: number;
+  /**
+   * Test/dev hook: allow auto-trusting loopback mint URLs (in-process fake
+   * mints). The daemon never enables this.
+   */
+  allowLoopbackMintAutoTrust?: boolean;
   /** Override the canonical wallet data directory. */
   walletDir?: string;
   /** Deprecated alias retained for existing callers during migration. */
@@ -2316,6 +2486,66 @@ export async function createCocoClient(
     },
   );
 
+  // Serialize trust through prepare per wallet and mint. A failed prepare must
+  // finish rolling back its trust before another receive can rely on it.
+  const mintPrepares: RecoveryWork = new Map();
+  const prepareReceive = (token: string) => {
+    const prepare = () => coco.ops.receive.prepare({ token });
+    let rawMint: string, mintUrl: string;
+    try {
+      rawMint = getTokenMetadata(token).mint;
+      mintUrl = normalizeMintUrl(rawMint);
+    } catch {
+      return prepare(); // Preserve coco's canonical invalid-token error.
+    }
+
+    const run = async () => {
+      if (await coco.mint.isTrustedMint(mintUrl)) return prepare();
+      // normalizeMintUrl strips credentials, so check the original token URL.
+      if (!isAutoTrustableMintUrl(rawMint, { allowLoopback: options.allowLoopbackMintAutoTrust })) {
+        logger.warn("Refusing to auto-trust mint for incoming Cashu token", { mintUrl });
+        return prepare();
+      }
+      await assertAutoTrustMintDnsPublic(mintUrl, {
+        allowLoopback: options.allowLoopbackMintAutoTrust,
+      });
+      logger.info("Trusting mint for incoming Cashu token", { mintUrl });
+      try {
+        // Coco flips trust before refreshing stale rows. Fetch first so a
+        // failed refresh cannot leave an unreachable mint trusted.
+        await coco.mint.addMint(mintUrl, { trusted: false });
+        await coco.mint.addMint(mintUrl, { trusted: true });
+      } catch (cause) {
+        // If the trust flip happened before a later error, undo it so a failed
+        // setup never leaves the mint trusted.
+        if (await coco.mint.isTrustedMint(mintUrl).catch(() => false)) {
+          await coco.mint.untrustMint(mintUrl).catch((error) => {
+            logger.warn("Could not untrust mint after failed trust setup", { mintUrl, error: String(error) });
+          });
+        }
+        if (isRetryableMintFetchFailure(cause)) {
+          // The SDK recognizes retryable errors by this substring.
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          const message = detail.includes("Failed to fetch mint")
+            ? detail : `Failed to fetch mint ${mintUrl}: ${detail}`;
+          throw new MintFetchError(mintUrl, message, cause);
+        }
+        // Permanent trust failure: fail fast without the SDK's retry marker.
+        throw permanentMintTrustError(mintUrl, cause);
+      }
+      try {
+        return await prepare();
+      } catch (error) {
+        await coco.mint.untrustMint(mintUrl).catch((cause) => {
+          logger.warn("Could not untrust mint after failed receive prepare", { mintUrl, error: String(cause) });
+        });
+        throw error;
+      }
+    };
+    const previous = mintPrepares.get(mintUrl) ?? Promise.resolve();
+    return trackRecovery(mintPrepares, mintUrl, previous.then(run, run));
+  };
+
   async function prepareOnlineSend(amount: number, mintUrl?: string, signal?: AbortSignal) {
     const targetMint = mintUrl
       ? normalizeMintUrl(mintUrl)
@@ -2465,7 +2695,7 @@ export async function createCocoClient(
       let preparedOperationId: string | undefined;
       try {
         await waitForRecovery();
-        const prepared = await coco.ops.receive.prepare({ token });
+        const prepared = await prepareReceive(token);
         preparedOperationId = prepared.id;
         updateReceiveToken(database, reservation.tokenHash, {
           state: "processing",
