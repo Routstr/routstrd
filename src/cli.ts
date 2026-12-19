@@ -105,6 +105,7 @@ import { isStandaloneExecutable, pm2DaemonArgs } from "./runtime";
 import { VERSION } from "./version";
 import {
   buildImageRequest,
+  decodeImageBase64,
   effectiveFormat,
   findUsageRow,
   formatBytes,
@@ -120,6 +121,7 @@ import {
   selectDefaultImageModel,
   sizeWarnings,
   sniffImageFormat,
+  unusedOutputPath,
   withFormatExtension,
   strippableFields,
   type ImageModel,
@@ -2029,13 +2031,25 @@ program
       process.exit(1);
     }
 
+    // Strict digits: `Number.parseInt` silently turns "2.5" and "2abc" into 2,
+    // so a typo would spend sats on a count the caller never asked for.
+    if (!/^\d+$/.test(options.count)) {
+      console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
+      process.exit(1);
+    }
     const requestedCount = Number.parseInt(options.count, 10);
-    if (!Number.isFinite(requestedCount) || requestedCount < 1) {
+    if (requestedCount < 1) {
       console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
       process.exit(1);
     }
     if (requestedCount > 10) {
       console.error(`--count ${requestedCount} is too many for one request; the limit is 10.`);
+      process.exit(1);
+    }
+    if (isStdoutOutput(options.output) && requestedCount > 1) {
+      console.error(
+        `--output - can only write one image; use --count 1 or --output <dir>.`,
+      );
       process.exit(1);
     }
 
@@ -2207,7 +2221,7 @@ program
       try {
         bytes =
           image.kind === "base64"
-            ? new Uint8Array(Buffer.from(image.data, "base64"))
+            ? decodeImageBase64(image.data)
             : await fetchImageBytes(image.url);
       } catch (error) {
         console.error(error instanceof Error ? error.message : String(error));
@@ -2243,10 +2257,20 @@ program
       // otherwise leave a .png holding WebP; rename to match what arrived and say
       // so, since the caller wrote the old name.
       const declared = formatFromExtension(requested);
-      const target =
+      const corrected =
         declared && declared !== imageFormat
           ? withFormatExtension(requested, imageFormat)
-          : requested;
+          : undefined;
+      if (corrected && existsSync(corrected)) {
+        console.error(
+          `Note: ${corrected} already exists; keeping it and numbering the new file.`,
+        );
+      }
+      // A name the caller typed may overwrite what it names; a corrected name is
+      // this command's invention, so it must never clobber an unrelated file.
+      const target = corrected
+        ? unusedOutputPath(corrected, existsSync)
+        : requested;
       if (target !== requested) {
         console.error(
           `Note: wrote ${target} — the provider returned ${imageFormat.toUpperCase()}, not ${declared!.toUpperCase()}.`,

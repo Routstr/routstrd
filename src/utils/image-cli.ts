@@ -541,6 +541,28 @@ export function outputPaths(options: OutputPathOptions): string[] {
   );
 }
 
+/**
+ * A path that does not exist yet, numbering the stem when `path` is taken.
+ *
+ * Used when the written name is *derived* rather than the one the caller typed
+ * (`cat.png` corrected to `cat.webp` because the provider answered WebP): an
+ * explicit `-o` may overwrite what it names, but a name this command invented
+ * must never destroy an unrelated file that happens to match it.
+ */
+export function unusedOutputPath(
+  path: string,
+  exists: (candidate: string) => boolean,
+): string {
+  if (!exists(path)) return path;
+  const match = path.match(KNOWN_EXTENSION);
+  const base = match ? path.slice(0, path.length - match[0].length) : path;
+  const extension = match ? match[0] : "";
+  for (let index = 1; ; index++) {
+    const candidate = `${base}-${index}${extension}`;
+    if (!exists(candidate)) return candidate;
+  }
+}
+
 /** Human-readable byte count for the summary line. */
 export function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -557,6 +579,28 @@ export function formatBytes(bytes: number): string {
  * PNG is a few megabytes) and low enough to fail fast.
  */
 export const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * Decode one inline base64 image under the same ceiling as a fetched image.
+ *
+ * A provider controls the base64 string in the response body, so decoding it
+ * blindly allocates a second copy of however many bytes it chose to send. The
+ * encoded length is checked to estimate the decoded size *before* allocating,
+ * so the URL and inline paths share one limit (`MAX_IMAGE_BYTES`).
+ */
+export function decodeImageBase64(
+  data: string,
+  limit: number = MAX_IMAGE_BYTES,
+): Uint8Array {
+  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
+  const decodedSize = Math.floor((data.length * 3) / 4) - padding;
+  if (decodedSize > limit) {
+    throw new Error(
+      `The inline image is larger than ${formatBytes(limit)}; refusing to decode it.`,
+    );
+  }
+  return new Uint8Array(Buffer.from(data, "base64"));
+}
 
 /**
  * Read a response body, refusing to buffer more than `limit` bytes.
