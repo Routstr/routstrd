@@ -130,6 +130,8 @@ privateHosts.addSubnet("fc00::", 7, "ipv6");
 export interface AutoTrustMintPolicyOptions { allowLoopback?: boolean }
 
 // Syntactic guard for token-supplied URLs, not a DNS or redirect check.
+// Public mints require HTTPS; plaintext HTTP is allowed only for the loopback
+// test hook (an in-process fake mint).
 export function isAutoTrustableMintUrl(
   mintUrl: string,
   { allowLoopback = false }: AutoTrustMintPolicyOptions = {},
@@ -139,12 +141,85 @@ export function isAutoTrustableMintUrl(
   if (url.protocol !== "https:" && url.protocol !== "http:") return false;
   const host = url.hostname.replace(/^\[|\]$|\.$/g, "");
   const ip = isIP(host);
-  if (ip) {
-    if (allowLoopback && (host === "::1" || host.startsWith("127."))) return true;
-    return !privateHosts.check(host, ip === 6 ? "ipv6" : "ipv4");
-  }
-  if (host === "localhost" || host.endsWith(".localhost")) return allowLoopback;
+  const loopback = ip
+    ? host === "::1" || host.startsWith("127.")
+    : host === "localhost" || host.endsWith(".localhost");
+  if (loopback) return allowLoopback;
+  if (url.protocol !== "https:") return false;
+  if (ip) return !privateHosts.check(host, ip === 6 ? "ipv6" : "ipv4");
   return host.includes(".") && !/\.(local|internal|lan|home|home\.arpa)$/.test(host);
+}
+
+const RETRYABLE_MINT_HTTP_STATUSES = new Set([408, 425, 429, 500, 502, 503, 504]);
+const RETRYABLE_NETWORK_CODES = new Set([
+  "ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT",
+  "EHOSTUNREACH", "ENETUNREACH", "ECONNABORTED", "EPIPE",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_SOCKET",
+  "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+]);
+
+function errorChain(error: unknown): unknown[] {
+  const chain: unknown[] = [];
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  while (current !== undefined && current !== null && !seen.has(current) && chain.length < 8) {
+    chain.push(current);
+    seen.add(current);
+    if (typeof current !== "object") break;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return chain;
+}
+
+const isMintFetchWrapper = (node: unknown): boolean =>
+  node instanceof Error && (node.name === "MintFetchError" || node.name === "KeysetSyncError");
+
+/**
+ * Whether a failed auto-trust fetch is worth retrying later. The SDK caches a
+ * token for retry only when the error message contains "Failed to fetch mint",
+ * so permanent failures (bad URL, invalid mint response, local persistence
+ * errors) must not be labeled that way.
+ */
+function isRetryableMintFetchFailure(error: unknown): boolean {
+  const chain = errorChain(error);
+  const inner = chain.filter((node) => !isMintFetchWrapper(node));
+  for (const node of inner) {
+    if (!(node instanceof Error)) continue;
+    const status = (node as { status?: unknown }).status;
+    const code = (node as { code?: unknown }).code;
+    if (node.name === "NetworkError" || node.name === "RateLimitError") return true;
+    if (node.name === "HttpResponseError") {
+      if (typeof status === "number") return RETRYABLE_MINT_HTTP_STATUSES.has(status);
+      return true;
+    }
+    if (typeof code === "string") {
+      if (RETRYABLE_NETWORK_CODES.has(code)) return true;
+      if (/^(SQLITE|ERR_INVALID|ERR_ASSERT)/.test(code)) return false;
+    }
+    if (node.name === "SyntaxError" || node.name === "MintOperationError") return false;
+  }
+  const detail = inner
+    .map((node) => (node instanceof Error ? `${node.name}: ${node.message}` : String(node)))
+    .join("\n")
+    .toLowerCase();
+  if (/network|fetch failed|failed to fetch|timed out|timeout|unable to connect|connection (refused|reset)|socket|getaddrinfo|aborted/.test(detail)) {
+    return true;
+  }
+  // Coco's wrapper without a cause still means the fetch itself failed.
+  if (chain.some(isMintFetchWrapper) && inner.length === 0) return true;
+  // Any other MintFetchError/cause we cannot classify is treated as permanent.
+  return false;
+}
+
+function permanentMintTrustError(mintUrl: string, cause: unknown): Error {
+  const inner = errorChain(cause).find(
+    (node) => node instanceof Error && !isMintFetchWrapper(node),
+  );
+  const raw = inner instanceof Error ? inner.message : String(cause);
+  const detail = /failed to fetch mint/i.test(raw)
+    ? inner instanceof Error ? inner.name : "invalid mint response"
+    : raw;
+  return new Error(`Cannot trust mint ${mintUrl}: ${detail}`, { cause });
 }
 
 const NPC_DEFAULT_BASE_URL = "https://npubx.cash";
@@ -2385,11 +2460,22 @@ export async function createCocoClient(
         await coco.mint.addMint(mintUrl, { trusted: false });
         await coco.mint.addMint(mintUrl, { trusted: true });
       } catch (cause) {
-        // The SDK recognizes retryable errors by this substring.
-        const detail = cause instanceof Error ? cause.message : String(cause);
-        const message = detail.includes("Failed to fetch mint")
-          ? detail : `Failed to fetch mint ${mintUrl}: ${detail}`;
-        throw new MintFetchError(mintUrl, message, cause);
+        // If the trust flip happened before a later error, undo it so a failed
+        // setup never leaves the mint trusted.
+        if (await coco.mint.isTrustedMint(mintUrl).catch(() => false)) {
+          await coco.mint.untrustMint(mintUrl).catch((error) => {
+            logger.warn("Could not untrust mint after failed trust setup", { mintUrl, error: String(error) });
+          });
+        }
+        if (isRetryableMintFetchFailure(cause)) {
+          // The SDK recognizes retryable errors by this substring.
+          const detail = cause instanceof Error ? cause.message : String(cause);
+          const message = detail.includes("Failed to fetch mint")
+            ? detail : `Failed to fetch mint ${mintUrl}: ${detail}`;
+          throw new MintFetchError(mintUrl, message, cause);
+        }
+        // Permanent trust failure: fail fast without the SDK's retry marker.
+        throw permanentMintTrustError(mintUrl, cause);
       }
       try {
         return await prepare();

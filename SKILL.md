@@ -711,10 +711,11 @@ default mint, and the default is used when a wallet command does not include
 `--mint-url`. An existing wallet keeps whatever default it already has; the
 shipped mints are only added as trusted, never as the default. Use
 `routstrd wallet mints add <url>` to trust another mint. Receiving a Cashu
-token automatically trusts its HTTP(S) mint unless the URL contains credentials,
+token automatically trusts its HTTPS mint unless the URL contains credentials,
 a local hostname or a private or reserved IP address. This check does not
 resolve DNS or inspect redirects. A failed mint fetch leaves the token
-retryable. If receive preparation fails, the wallet rolls back new trust.
+retryable; a mint that answers with an HTTP error or invalid data is refused
+instead. If receive preparation fails, the wallet rolls back new trust.
 
 ### `routstrd send <target>` / `routstrd receive <value>`
 

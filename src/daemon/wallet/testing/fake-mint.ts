@@ -59,6 +59,8 @@ export class FakeMint {
 
   /** When set, POST /v1/mint/bolt11 fails with this NUT error. */
   mintError: { code: number; detail: string } | null = null;
+  /** When set, GET /v1/info fails with this HTTP status and JSON body. */
+  infoFailure: { status: number; body?: unknown } | null = null;
   /** When set, quote creation returns this expiry (epoch seconds). */
   quoteExpiry: number | null = 3_600;
   /**
@@ -210,6 +212,9 @@ export class FakeMint {
 
     if (pathname === "/v1/info") {
       this.infoRequests += 1;
+      if (this.infoFailure) {
+        return this.json(this.infoFailure.body ?? { detail: "info unavailable" }, this.infoFailure.status);
+      }
       return this.json({
         name: "fake-mint",
         version: "0.0.1",

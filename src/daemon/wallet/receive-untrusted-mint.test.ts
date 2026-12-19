@@ -74,11 +74,14 @@ describe("receiving a token from an untrusted mint", () => {
     }
   });
 
-  it("permits public HTTP(S) URLs and limits the test override to loopback", () => {
+  it("permits public HTTPS URLs and limits plaintext HTTP to the loopback test override", () => {
     for (const host of ["mint.example.com", "8.8.8.8", "[2606:4700:4700::1111]"]) {
-      expect(isAutoTrustableMintUrl(`http://${host}`)).toBe(true);
+      expect(isAutoTrustableMintUrl(`http://${host}`)).toBe(false);
       expect(isAutoTrustableMintUrl(`https://${host}/Bitcoin`)).toBe(true);
     }
+    expect(isAutoTrustableMintUrl("http://127.0.0.1:3338", { allowLoopback: true })).toBe(true);
+    expect(isAutoTrustableMintUrl("http://localhost:3338", { allowLoopback: true })).toBe(true);
+    expect(isAutoTrustableMintUrl("http://mint.example.com", { allowLoopback: true })).toBe(false);
     for (const host of ["127.0.0.1", "localhost", "[::1]"]) {
       expect(isAutoTrustableMintUrl(`http://${host}:3338`)).toBe(false);
       expect(isAutoTrustableMintUrl(`http://${host}:3338`, { allowLoopback: true })).toBe(true);
@@ -131,5 +134,26 @@ describe("receiving a token from an untrusted mint", () => {
     const { client, mint } = await bootWallet();
     await expect(client.receiveCashu("not-a-cashu-token")).rejects.toThrow(/Invalid token/);
     expect(await client.listMints()).not.toContain(mint.url);
+  });
+
+  it("fails fast on a mint that answers /v1/info with an error instead of the retry marker", async () => {
+    const { client, mint, walletDir, tokenFrom } = await bootWallet();
+    mint.infoFailure = { status: 404, body: { detail: "no such mint" } };
+    const error = await client.receiveCashu(tokenFrom()).then(
+      () => undefined,
+      (caught: unknown) => caught,
+    );
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toMatch(/Cannot trust mint/);
+    expect((error as Error).message).not.toMatch(/Failed to fetch mint/);
+    expect(await client.listMints()).not.toContain(mint.url);
+    // A failed permanent setup must not reserve the token forever.
+    const db = new Database(join(walletDir, "coco.db"));
+    try {
+      const rows = db.query("SELECT COUNT(*) AS count FROM routstrd_receive_tokens").get() as { count: number };
+      expect(rows.count).toBe(0);
+    } finally {
+      db.close();
+    }
   });
 });
