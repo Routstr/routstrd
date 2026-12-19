@@ -249,7 +249,7 @@ section is a routing policy, nothing more:
 | --- | --- |
 | `off` (default) | No TEE restriction or appraisal. |
 | `auto` | Appraise a connection when the selected origin publishes an admitted enclave listing; undiscovered or unattested nodes route normally. |
-| `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin that publishes an enclave claim may qualify; nothing has to be approved in advance. |
+| `required` (`tee-only`) | Appraise every request and fail closed. Any discovered origin that publishes an enclave claim may qualify; nothing has to be approved in advance. A confidential request (`x-routstr-verify: confidential`) goes only to such an origin too, but is not appraised: the confidential protocol keeps the prompt from the node instead. |
 
 An older file may still carry `enclava.pins`, `enclava.verifier`,
 `enclava.enabled` or `enclava.teeRequired`. Those keys are retired: nothing

@@ -78,6 +78,30 @@ export function isLevelEnabled(level: LogLevel, minLevel: LogLevel): boolean {
 
 type LogSink = (logsDir: string, level: string, ...args: unknown[]) => void;
 
+/**
+ * The text of one log entry. No argument may end the line: a node's text
+ * reaches the log through the SDK's own messages too.
+ */
+export function logMessage(args: unknown[]): string {
+  return args
+    .map((a) => {
+      if (a instanceof Error) {
+        // The stack repeats the message; its frames come from this process.
+        const frames = a.stack?.split("\n").filter((l) => /^\s+at /.test(l)).map(oneLine) ?? [];
+        return [oneLine(a.message), ...frames].join("\n");
+      }
+      if (typeof a === "object") {
+        try {
+          return oneLine(JSON.stringify(a));
+        } catch {
+          return oneLine(String(a));
+        }
+      }
+      return oneLine(String(a));
+    })
+    .join(" ");
+}
+
 // NOTE: writes are synchronous on purpose — the daemon calls process.exit()
 // right after logger.error(...) on fatal paths, and async writes were being
 // silently dropped, making startup failures invisible.
@@ -85,21 +109,7 @@ function writeLog(logsDir: string, level: string, ...args: unknown[]) {
   if (isTest) return;
   ensureDir(logsDir);
   const timestamp = new Date().toISOString();
-  const message = args
-    .map((a) => {
-      if (a instanceof Error) {
-        return `${a.message}${a.stack ? `\n${a.stack}` : ""}`;
-      }
-      if (typeof a === "object") {
-        try {
-          return JSON.stringify(a);
-        } catch {
-          return String(a);
-        }
-      }
-      return String(a);
-    })
-    .join(" ");
+  const message = logMessage(args);
   const line = `[${timestamp}] [${level}] ${message}\n`;
   const logFile = getLogFileForDate(logsDir, new Date(timestamp));
   try {

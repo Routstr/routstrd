@@ -195,6 +195,13 @@ request's number on its connection). The daemon logs one line per request
 (`[confidential] request {...}`: framing, what it found, time to first
 token, bytes each way), without content or credentials.
 
+**Stopping.** `routstrd stop`, SIGTERM and SIGINT let running confidential
+requests finish: idle connections and spares close at once, new confidential
+requests are answered with 503, and the last connections close when their
+request is done. A second signal ends the daemon without waiting; the node
+then charges the requests it cuts (the whole reservation once the body was
+released).
+
 ## Pre-warming
 
 Most of a cold request is the two-party preprocessing (about 18 MB from the
@@ -205,10 +212,11 @@ credential only (not to a model or a body length).
 
 - Framing `"1.1"`: one armed connection per (node, credential, client) while
   that key has traffic.
-- Framing `"2"`: one armed connection per key while it has traffic **and every
-  open connection of it is busy**, so a burst does not wait for a handshake.
-  A single client sending one request at a time reuses its open connection
-  and needs none.
+- Framing `"2"`: one armed connection per key whose requests overlapped
+  recently, **while every open connection of it is busy**, so the next burst
+  does not wait for a handshake. A single client sending one request at a time
+  reuses its open connection and gets none; a spare that ages out unused is
+  not replaced until requests overlap again.
 
 It is on by default and only reacts to traffic (a key is armed only after one
 of its requests settled, one arm at a time); an idle routstrd keeps none.

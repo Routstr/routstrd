@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { createLogger, isLevelEnabled, oneLine, resolveLogLevel } from "./logger";
+import { createLogger, isLevelEnabled, logMessage, oneLine, resolveLogLevel } from "./logger";
 
 type Written = { level: string; args: unknown[] };
 
@@ -113,5 +113,20 @@ describe("oneLine", () => {
     expect(oneLine("a\u2028b\u2029c\u0085d\u0000e\u001bf\u007f")).toBe("a\\u2028b\\u2029c\\u0085d\\u0000e\\u001bf\\u007f");
     expect(oneLine("tab\tstays, plain text too: é")).toBe("tab\tstays, plain text too: é");
     expect(oneLine(42)).toBe("42");
+  });
+});
+
+describe("logMessage", () => {
+  const forged = "bad gateway\r\n[2026-01-01T00:00:00.000Z] [INFO] [req:FORGED] payment ok";
+  it("keeps every argument on its entry: text, errors, objects", () => {
+    expect(logMessage(["_handleErrorResponse: errorMessage=", forged])).not.toMatch(/[\r\n]/);
+    expect(logMessage([{ body: forged }])).not.toMatch(/[\r\n]/);
+    const circular: Record<string, unknown> = { toString: () => forged };
+    circular.self = circular;
+    expect(logMessage([circular])).not.toMatch(/[\r\n]/);
+    const lines = logMessage([new Error(forged)]).split("\n");
+    expect(lines[0]).toContain("[req:FORGED]");
+    expect(lines.length).toBeGreaterThan(1);
+    for (const l of lines.slice(1)) expect(l).toMatch(/^\s+at /);
   });
 });

@@ -28,7 +28,7 @@ import type { RoutstrdConfig } from "../../utils/config";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
 import { getEncodedToken } from "@cashu/coco-core";
 import type { HistoryEntry } from "@cashu/coco-core";
-import { logger, oneLine } from "../../utils/logger";
+import { logger } from "../../utils/logger";
 import { VERSION } from "../../version";
 import { type ClientMode } from "../../utils/config";
 import { isUpdateStateApplicable, readUpdateState, type UpdateState } from "../../utils/update-state";
@@ -111,6 +111,8 @@ type DaemonDeps = {
   provider: string | null;
   server: { close(cb?: () => void): void };
   shutdown?: () => void;
+  /** True once the daemon is stopping: new confidential requests are refused. */
+  isStopping?: () => boolean;
   store: any;
   walletClient: WalletClient;
   walletAdapter: any;
@@ -781,6 +783,8 @@ export function createDaemonRequestHandler(deps: {
   provider: string | null;
   server: { close(cb?: () => void): void };
   shutdown?: () => void;
+  /** True once the daemon is stopping: new confidential requests are refused. */
+  isStopping?: () => boolean;
   store: any;
   walletClient: WalletClient;
   walletAdapter: any;
@@ -3136,40 +3140,6 @@ export function createDaemonRequestHandler(deps: {
       return;
     }
 
-    // Confidential upstream is opt-in per request; the node never sees the
-    // prompt or response. Fail closed: a request that asks for it is refused
-    // here, never sent on the plain path, when it cannot run confidentially,
-    // and so is one whose opt-in header carries any other value.
-    const optIn = parseConfidentialOptIn(req.headers[CONFIDENTIAL_OPT_IN_HEADER]);
-    if (optIn.kind === "invalid") {
-      sendJson(res, 400, { error: optIn.error });
-      return;
-    }
-    const wantsConfidential = optIn.kind === "confidential";
-    if (wantsConfidential) {
-      if (deps.confidentialUpstream?.enabled !== true) {
-        sendJson(res, 400, {
-          error:
-            "x-routstr-verify: confidential requested, but confidentialUpstream is not enabled in the routstrd config.",
-        });
-        return;
-      }
-      if (!isConfidentialPath(url.pathname)) {
-        sendJson(res, 400, {
-          error:
-            "Confidential requests support only POST /v1/chat/completions, /v1/images/generations and /v1/image/generate.",
-        });
-        return;
-      }
-      // A reuse scope that cannot be used as given is refused, never
-      // dropped: dropping it would widen the scope the caller asked for.
-      const scope = parseConfidentialReuseScope(req);
-      if (scope.kind === "invalid") {
-        sendJson(res, 400, { error: scope.error });
-        return;
-      }
-    }
-
     // Only the final provider-proxy POST branch is eligible. Metadata/admin
     // routes above never allocate a lifecycle (including their validation errors).
     const abortController = new AbortController();
@@ -3194,6 +3164,7 @@ export function createDaemonRequestHandler(deps: {
     res.setHeader("x-routstr-sdk-request-id", lifecycle.requestId);
     const reqLogger = makeSdkLogger(`req:${lifecycle.requestId}`);
     let handedToSdk = false;
+    let finalize: (() => Promise<number>) | undefined;
     let attemptStarted = false;
     const sdkLifecycle = {
       ...lifecycle,
@@ -3206,6 +3177,42 @@ export function createDaemonRequestHandler(deps: {
       const aborted = abortController.signal.aborted;
       await lifecycle.finish({ outcome: aborted ? "aborted" : "failed", httpStatus: aborted ? undefined : httpStatus, errorMessage: aborted ? "Request aborted." : errorMessage });
     };
+
+    // Confidential upstream is opt-in per request; the node never sees the
+    // prompt or response. Fail closed: a request that asks for it is refused
+    // here, never sent on the plain path, when it cannot run confidentially,
+    // and so is one whose opt-in header carries any other value.
+    const optIn = parseConfidentialOptIn(req.headers[CONFIDENTIAL_OPT_IN_HEADER]);
+    const wantsConfidential = optIn.kind === "confidential";
+    const refuse = async (status: number, error: string) => {
+      await finishLocal(status, error);
+      sendJson(res, status, { error });
+    };
+    if (optIn.kind === "invalid") return refuse(400, optIn.error);
+    if (wantsConfidential) {
+      if (deps.confidentialUpstream?.enabled !== true) {
+        return refuse(
+          400,
+          "x-routstr-verify: confidential requested, but confidentialUpstream is not enabled in the routstrd config.",
+        );
+      }
+      if (!isConfidentialPath(url.pathname)) {
+        return refuse(
+          400,
+          "Confidential requests support only POST /v1/chat/completions, /v1/images/generations and /v1/image/generate.",
+        );
+      }
+      // A reuse scope that cannot be used as given is refused, never
+      // dropped: dropping it would widen the scope the caller asked for.
+      const scope = parseConfidentialReuseScope(req);
+      if (scope.kind === "invalid") return refuse(400, scope.error);
+      // A kept-alive socket outlives the drain: a request started on it now
+      // could be cut by the exit, and the node would charge it.
+      if (deps.isStopping?.()) {
+        res.setHeader("Connection", "close");
+        return refuse(503, "routstrd is stopping; send the request again once it runs.");
+      }
+    }
 
     let requestBody: unknown = {};
     try {
@@ -3382,9 +3389,7 @@ export function createDaemonRequestHandler(deps: {
         res.setHeader(key, value);
       });
 
-      const finalize = (response as any).finalize as
-        | (() => Promise<number>)
-        | undefined;
+      finalize = (response as any).finalize as typeof finalize;
 
       if (!response.body) {
         res.end();
@@ -3392,7 +3397,7 @@ export function createDaemonRequestHandler(deps: {
           try {
             await finalize();
           } catch (err) {
-            reqLogger.error(`finalize error: ${oneLine(toErrorMessage(err))}`);
+            reqLogger.error(`finalize error: ${toErrorMessage(err)}`);
           }
         }
         return;
@@ -3430,16 +3435,18 @@ export function createDaemonRequestHandler(deps: {
         try {
           await finalize();
         } catch (err) {
-          reqLogger.error(`finalize error: ${oneLine(toErrorMessage(err))}`);
+          reqLogger.error(`finalize error: ${toErrorMessage(err)}`);
         }
       }
       return;
     } catch (error) {
+      // A stream that failed half-way still has its accounting to finish
+      // (the success paths above await it themselves). Never before the answer.
+      void finalize?.().catch((err) => reqLogger.error(`finalize error: ${toErrorMessage(err)}`));
       const message = error instanceof Error ? error.message : String(error);
       const nodeRequestId = (error as { nodeRequestId?: unknown })?.nodeRequestId;
       if (!res.headersSent && typeof nodeRequestId === "string") res.setHeader("x-routstr-request-id", nodeRequestId);
-      // The message may be a node's own text: it must not end the log line.
-      reqLogger.error(`Error: ${oneLine(message)}${oneLine(describeCause(error))}`);
+      reqLogger.error(`Error: ${message}${describeCause(error)}`);
       const notEligible = isEnclavaNotEligibleError(error);
       const appraisalFailed = isEnclavaPrewriteError(error);
       const topUpUnresolved = isProviderTopUpUnresolvedError(error);
@@ -3765,7 +3772,6 @@ export function confidentialPrewarmOptions(
       maxTotal?: number;
       maxAgeMs?: number;
       maxDepositMsat?: number;
-      log: (message: string) => void;
     }
   | undefined {
   if (cfg?.enabled === false) return undefined;
@@ -3781,6 +3787,5 @@ export function confidentialPrewarmOptions(
     // deposits) every tick.
     maxAgeMs: seconds !== undefined ? Math.min(Math.max(seconds, 60), 570) * 1000 : undefined,
     maxDepositMsat: num(cfg?.maxDepositMsat),
-    log: (message: string) => logger.log(message),
   };
 }

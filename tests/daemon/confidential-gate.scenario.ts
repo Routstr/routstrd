@@ -180,6 +180,37 @@ for (const deps of [stubDeps, enabled]) {
   assert(ok.status === 200 && routedCount === 1, `reuse scope of 256 bytes: status ${ok.status}, body ${ok.body}`);
 }
 
+// The reuse scope reaches the SDK: one per local API key, narrowed by the header.
+{
+  const scopes: unknown[] = [];
+  const routed = {
+    ...enabled,
+    store: { getState: () => ({ clientIds: [] }) },
+    routeRequests: async (options: Record<string, unknown>) => {
+      scopes.push((options.confidential as { reuseScope?: unknown }).reuseScope);
+      return new Response("{}", { status: 200, headers: { "content-type": "application/json" } });
+    },
+  };
+  const a = { authorization: "Bearer sk-local-a" };
+  for (const headers of [a, a, { authorization: "Bearer sk-local-b" }, { ...a, "x-routstr-reuse-scope": "conv-1" }]) {
+    const r = await post(routed, "/v1/chat/completions", "confidential", headers);
+    assert(r.status === 200, `reuse scope: status ${r.status}, body ${r.body}`);
+  }
+  for (const s of scopes) assert(/^client-[0-9a-f]{32}$/.test(String(s)), `reuse scope: ${String(s)}`);
+  assert(scopes[0] === scopes[1], "one key, two scopes");
+  assert(new Set(scopes).size === 3, `scopes not separated: ${JSON.stringify(scopes)}`);
+}
+
+// Stopping: a new confidential request on a kept socket is refused, not started.
+{
+  let routedCount = 0;
+  const r = await post(
+    { ...enabled, isStopping: () => true, routeRequests: async () => ((routedCount += 1), new Response("{}")) },
+    "/v1/chat/completions",
+  );
+  assert(r.status === 503 && routedCount === 0, `stopping: status ${r.status}, routed ${routedCount}`);
+}
+
 // padBucket reaches the SDK option, and the SDK's warnings have a sink.
 {
   let confidential: Record<string, unknown> | undefined;
