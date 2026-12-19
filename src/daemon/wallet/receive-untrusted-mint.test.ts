@@ -4,7 +4,12 @@ import { Amount, getEncodedToken } from "@cashu/cashu-ts";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createCocoClient, DEFAULT_TRUSTED_MINT_URLS, isAutoTrustableMintUrl } from "./coco-client";
+import {
+  assertAutoTrustMintDnsPublic,
+  createCocoClient,
+  DEFAULT_TRUSTED_MINT_URLS,
+  isAutoTrustableMintUrl,
+} from "./coco-client";
 import { FakeMint } from "./testing/fake-mint";
 
 async function bootWallet(allowLoopbackMintAutoTrust = true) {
@@ -134,6 +139,48 @@ describe("receiving a token from an untrusted mint", () => {
     const { client, mint } = await bootWallet();
     await expect(client.receiveCashu("not-a-cashu-token")).rejects.toThrow(/Invalid token/);
     expect(await client.listMints()).not.toContain(mint.url);
+  });
+
+  it("rejects hostnames resolving to private addresses before trusting", async () => {
+    await expect(
+      assertAutoTrustMintDnsPublic("https://evil.example", {
+        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+      }),
+    ).rejects.toThrow(/private or reserved/);
+    await expect(
+      assertAutoTrustMintDnsPublic("https://mixed.example", {
+        lookupImpl: async () => [
+          { address: "93.184.216.34", family: 4 },
+          { address: "169.254.169.254", family: 4 },
+        ],
+      }),
+    ).rejects.toThrow(/private or reserved/);
+    await expect(
+      assertAutoTrustMintDnsPublic("https://mint.example", {
+        lookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      }),
+    ).resolves.toBeUndefined();
+    // A transient lookup failure is left to the mint fetch (retryable).
+    await expect(
+      assertAutoTrustMintDnsPublic("https://down.example", {
+        lookupImpl: async () => {
+          throw new Error("getaddrinfo EAI_AGAIN");
+        },
+      }),
+    ).resolves.toBeUndefined();
+    // Loopback only for the test hook's loopback hosts.
+    await expect(
+      assertAutoTrustMintDnsPublic("https://localhost", {
+        allowLoopback: true,
+        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+      }),
+    ).resolves.toBeUndefined();
+    await expect(
+      assertAutoTrustMintDnsPublic("https://evil.example", {
+        allowLoopback: true,
+        lookupImpl: async () => [{ address: "127.0.0.1", family: 4 }],
+      }),
+    ).rejects.toThrow(/private or reserved/);
   });
 
   it("fails fast on a mint that answers /v1/info with an error instead of the retry marker", async () => {

@@ -24,6 +24,7 @@ import type {
 } from "@cashu/coco-core";
 import { SqliteRepositories } from "@cashu/coco-sqlite-bun";
 import { BlockList, isIP } from "node:net";
+import { lookup as dnsLookup } from "node:dns/promises";
 import { getTokenMetadata } from "@cashu/cashu-ts";
 import { Database } from "bun:sqlite";
 import { NPCPlugin, type PluginApi as NpcPluginApi } from "coco-cashu-plugin-npc";
@@ -220,6 +221,58 @@ function permanentMintTrustError(mintUrl: string, cause: unknown): Error {
     ? inner instanceof Error ? inner.name : "invalid mint response"
     : raw;
   return new Error(`Cannot trust mint ${mintUrl}: ${detail}`, { cause });
+}
+
+type MintLookupAnswer = { address: string; family: number };
+type MintLookup = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<MintLookupAnswer[]>;
+
+function isPrivateOrReservedMintAddress(address: string): boolean {
+  const bare = address.replace(/^\[|\]$/g, "");
+  const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(bare);
+  const normalized = mapped ? mapped[1]! : bare;
+  const family = mapped ? 4 : isIP(normalized);
+  if (family !== 4 && family !== 6) return true;
+  return privateHosts.check(normalized, family === 6 ? "ipv6" : "ipv4");
+}
+
+export interface MintDnsPreflightOptions {
+  allowLoopback?: boolean;
+  lookupImpl?: MintLookup;
+}
+
+/**
+ * Best-effort preflight for auto-trusted mints: reject hostnames with any
+ * private/reserved DNS answer before trusting. Transient lookup failures are
+ * left to the mint fetch so they stay retryable. This does not resolve
+ * rebinding or redirects; it only considers URLs selected by auto-trust, never
+ * mints the user added explicitly.
+ */
+export async function assertAutoTrustMintDnsPublic(
+  mintUrl: string,
+  { allowLoopback = false, lookupImpl }: MintDnsPreflightOptions = {},
+): Promise<void> {
+  const url = URL.parse(mintUrl);
+  if (!url) return;
+  const host = url.hostname.replace(/^\[|\]$|\.$/g, "");
+  if (isIP(host) !== 0) return; // isAutoTrustableMintUrl already checked literals.
+  if (allowLoopback && (host === "localhost" || host.endsWith(".localhost"))) return;
+  const resolve = lookupImpl ?? (dnsLookup as unknown as MintLookup);
+  let answers: MintLookupAnswer[];
+  try {
+    answers = await resolve(host, { all: true, verbatim: true });
+  } catch {
+    return; // Let addMint surface a retryable DNS/fetch failure.
+  }
+  for (const answer of answers) {
+    if (isPrivateOrReservedMintAddress(answer.address)) {
+      throw new Error(
+        `Refusing to auto-trust mint ${mintUrl}: host ${host} resolves to private or reserved address ${answer.address}`,
+      );
+    }
+  }
 }
 
 const NPC_DEFAULT_BASE_URL = "https://npubx.cash";
@@ -2453,6 +2506,9 @@ export async function createCocoClient(
         logger.warn("Refusing to auto-trust mint for incoming Cashu token", { mintUrl });
         return prepare();
       }
+      await assertAutoTrustMintDnsPublic(mintUrl, {
+        allowLoopback: options.allowLoopbackMintAutoTrust,
+      });
       logger.info("Trusting mint for incoming Cashu token", { mintUrl });
       try {
         // Coco flips trust before refreshing stale rows. Fetch first so a
