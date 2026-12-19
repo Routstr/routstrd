@@ -163,6 +163,14 @@ Get wallet balance:
 routstrd balance
 ```
 
+`balance --delete-api-keys <baseUrl>` refunds a stored provider key's balance to
+a mint and then removes it. If the refund fails or the key has an unresolved
+refund claim or a top-up still in progress, the key is kept so the balance
+stays recoverable and the command exits non-zero. Add `--force` to remove it
+without a confirmed refund — for a provider that is gone for good; this
+forfeits any remaining balance. `--force` asks for confirmation unless `-y` is
+passed, and still refuses while a refund claim or top-up is unresolved.
+
 Test connection:
 ```sh
 routstrd ping
