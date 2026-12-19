@@ -6,6 +6,7 @@ import {
 } from "../enclava";
 import { CORS_ROUTES, corsHeadersFor } from "./cors";
 import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
+import { hasPendingTopUp } from "../wallet/topup-pending";
 import { randomBytes } from "crypto";
 import { type IncomingMessage, type ServerResponse } from "http";
 import { Readable } from "stream";
@@ -20,6 +21,7 @@ import {
   isProviderTopUpUnresolvedError,
   ProviderManager,
   formatModelPathWarmSummary,
+  type RefundResult,
 } from "@routstr/sdk/bun";
 import type { RequestLifecycleDriver, UsageTrackingDriver, SdkLogger, ImageModelCuration } from "@routstr/sdk/bun";
 import type { RequestResponseLogSink } from "../request-response-log-sink";
@@ -2008,13 +2010,18 @@ export function createDaemonRequestHandler(deps: {
       try {
         let baseUrl: string | undefined;
         let mintUrl: string | undefined;
+        let force = false;
+        const truthyFlag = (value: unknown) =>
+          value === true || value === "true" || value === "1";
         if (req.method === "DELETE") {
           baseUrl = url.searchParams.get("baseUrl") || undefined;
           mintUrl = url.searchParams.get("mintUrl") || undefined;
+          force = truthyFlag(url.searchParams.get("force"));
         } else {
           const body = await readJsonBody(req, maxRequestBytes);
           baseUrl = getRequiredStringField(body, "baseUrl");
           mintUrl = body.mintUrl as string | undefined;
+          force = truthyFlag(body.force);
         }
         if (!baseUrl) {
           sendJson(res, 400, {
@@ -2046,50 +2053,105 @@ export function createDaemonRequestHandler(deps: {
           }
         }
 
-        let refunded = false;
-        let refundMessage: string | undefined;
-        let refundedAmount: number | undefined;
-
-        if (mintUrl) {
-          try {
-            const balanceManager = deps.refundClient.getBalanceManager();
-            if (balanceManager) {
-              const refundResult = await balanceManager.refundApiKey({
-                mintUrl,
-                baseUrl: existing.baseUrl,
-                apiKey: existing.key,
-                forceRefund: true,
-              });
-              refunded = refundResult.success;
-              refundMessage = refundResult.message;
-              if (refundResult.refundedAmount) {
-                refundedAmount = Math.floor(
-                  refundResult.refundedAmount / 1000,
-                );
-              }
-            }
-          } catch (error) {
-            refundMessage = `Refund error: ${toErrorMessage(error)}`;
-          }
-        } else {
-          refundMessage = "No mint available to refund to";
+        if (!mintUrl && !force) {
+          sendJson(res, 409, {
+            error: "No mint available. The key was kept. Choose a mint with --mint-url, or pass --force to delete without a refund.",
+            output: { baseUrl: existing.baseUrl, removed: false, refunded: false },
+          });
+          return;
         }
 
-        // refundApiKey removes the key on success; remove manually on failure.
-        if (!refunded) {
-          deps.storageAdapter.removeApiKey(existing.baseUrl);
+        // Only the SDK can retire the refunded key. Removing by URL on failure
+        // can discard unclaimed credit or a replacement key saved during the call.
+        let result: RefundResult | undefined;
+        if (mintUrl) {
+          try {
+            const manager = deps.refundClient.getBalanceManager();
+            if (!manager) throw new Error("Refund service unavailable");
+            result = await manager.refundApiKey({
+              mintUrl,
+              baseUrl: existing.baseUrl,
+              apiKey: existing.key,
+              forceRefund: true,
+            });
+          } catch (error) {
+            result = { success: false, message: toErrorMessage(error) };
+          }
+        }
+
+        const removed = deps.storageAdapter.getApiKey(existing.baseUrl)?.key !== existing.key;
+        const refunded = result?.success === true;
+        const refundMessage = result?.message ?? (mintUrl ? undefined : "No mint available to refund to");
+        const output = {
+          baseUrl: existing.baseUrl,
+          removed,
+          refunded,
+          refundMessage,
+          refundedAmount: result?.refundedAmount === undefined
+            ? undefined
+            : Math.floor(result.refundedAmount / 1000),
+        };
+
+        if (force && (!refunded || !removed)) {
+          // --force is an explicit opt-in to deleting without a confirmed
+          // refund. Still never remove a replacement key, and keep a key whose
+          // refund claim is unresolved so the payout can be recovered later.
+          const stored = deps.storageAdapter.getApiKey(existing.baseUrl);
+          if (stored && stored.key === existing.key && stored.refundPendingAt !== undefined) {
+            sendJson(res, 409, {
+              error:
+                "Refund outcome for this key is unresolved; deleting it could strand a payout. Retry the refund instead of --force.",
+              output: { ...output, removed: false, refunded: false, refundPending: true },
+            });
+            return;
+          }
+          if (stored && stored.key === existing.key && hasPendingTopUp(deps.storageAdapter, existing.baseUrl)) {
+            sendJson(res, 409, {
+              error:
+                "A top-up for this provider is still in progress or awaiting settlement; --force cannot delete the key while funds may still be credited. Wait for the top-up to settle and retry.",
+              output: { ...output, removed: false, refunded: false, topUpPending: true },
+            });
+            return;
+          }
+          if (stored && stored.key === existing.key) {
+            deps.storageAdapter.removeApiKey(existing.baseUrl);
+          }
+          const removedNow =
+            deps.storageAdapter.getApiKey(existing.baseUrl)?.key !== existing.key;
+          if (!removedNow) {
+            sendJson(res, 502, {
+              error: "Could not remove the API key.",
+              output: { ...output, removed: false },
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            output: {
+              ...output,
+              removed: true,
+              forced: true,
+              message: refunded
+                ? `Removed API key for ${existing.baseUrl}`
+                : `Removed API key for ${existing.baseUrl} without a confirmed refund (--force).`,
+            },
+          });
+          return;
+        }
+
+        if (!refunded || !removed) {
+          const status = removed ? "The original key is no longer stored." : "The key was kept.";
+          const message = refunded ? "Refund completed." : "Refund not confirmed.";
+          sendJson(res, result?.skipped || refunded ? 409 : 502, {
+            error: `${message} ${status}`,
+            output,
+          });
+          return;
         }
 
         sendJson(res, 200, {
           output: {
-            baseUrl: existing.baseUrl,
-            removed: true,
-            refunded,
-            refundedAmount,
-            refundMessage,
-            message: refunded
-              ? `Refunded and removed API key for ${existing.baseUrl}`
-              : `Removed API key for ${existing.baseUrl} (refund failed: ${refundMessage ?? "unknown"})`,
+            ...output,
+            message: `Refunded and removed API key for ${existing.baseUrl}`,
           },
         });
       } catch (error) {

@@ -1305,7 +1305,33 @@ program
     "--mint-url <url>",
     "Mint URL to refund the deleted API key balance to (defaults to active wallet mint)",
   )
-  .action(async (options: { apiKeys: boolean; deleteApiKeys?: string; mintUrl?: string }) => {
+  .option(
+    "--force",
+    "Delete the API key even if refunding its balance fails or no mint is available (remaining credit may be lost)",
+    false,
+  )
+  .option("-y, --yes", "Skip the confirmation prompt for --force", false)
+  .action(async (options: { apiKeys: boolean; deleteApiKeys?: string; mintUrl?: string; force?: boolean; yes?: boolean }) => {
+    if (options.deleteApiKeys && options.force && !options.yes) {
+      const rl = require("readline").createInterface({
+        input: process.stdin,
+        output: process.stdout,
+      });
+      const answer = await new Promise<string>((resolve) => {
+        rl.question(
+          "WARNING: --force deletes the API key even if its refund fails or no mint is available; remaining credit on the node may be lost. Continue? [y/N] ",
+          (value: string) => {
+            rl.close();
+            resolve(value.trim().toLowerCase());
+          },
+        );
+      });
+      if (answer !== "y" && answer !== "yes") {
+        console.log("Aborted.");
+        return;
+      }
+    }
+
     await ensureDaemonRunning();
 
     if (options.deleteApiKeys) {
@@ -1313,6 +1339,9 @@ program
       const queryParts = [`baseUrl=${encodeURIComponent(baseUrl)}`];
       if (options.mintUrl) {
         queryParts.push(`mintUrl=${encodeURIComponent(options.mintUrl)}`);
+      }
+      if (options.force) {
+        queryParts.push("force=true");
       }
       const result = await callDaemon(
         `/keys/api/delete?${queryParts.join("&")}`,
@@ -1329,10 +1358,30 @@ program
             refunded?: boolean;
             refundedAmount?: number;
             refundMessage?: string;
+            forced?: boolean;
+            refundPending?: boolean;
+            topUpPending?: boolean;
             message?: string;
           }
         | undefined;
       if (out) {
+        if (out.refundPending) {
+          console.error(
+            "The refund outcome for this key is unresolved; the key was kept so a pending payout can still be recovered. Retry the refund instead of using --force.",
+          );
+          process.exit(1);
+        }
+        if (out.topUpPending) {
+          console.error(
+            "A top-up for this provider is still in progress or awaiting settlement; the key was kept so newly credited funds are not lost. Wait for it to settle and retry.",
+          );
+          process.exit(1);
+        }
+        if (out.forced && out.removed && !out.refunded) {
+          console.warn(
+            "Warning: the API key was removed without a confirmed refund; any remaining credit on the node may be lost.",
+          );
+        }
         console.log(out.message ?? `Removed API key for ${baseUrl}`);
         if (out.refunded && out.refundedAmount !== undefined) {
           console.log(`  Refunded: ${out.refundedAmount} sats`);
