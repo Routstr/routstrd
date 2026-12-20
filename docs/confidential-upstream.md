@@ -198,7 +198,9 @@ token, bytes each way), without content or credentials.
 **Stopping.** `routstrd stop`, SIGTERM and SIGINT let running confidential
 requests finish: idle connections and spares close at once, new confidential
 requests are answered with 503, and the last connections close when their
-request is done. A second signal ends the daemon without waiting; the node
+request is done. That includes a request whose client already left (it was
+cancelled while the provider answered): the daemon waits until it has settled
+by its usage. A second signal ends the daemon without waiting; the node
 then charges the requests it cuts (the whole reservation once the body was
 released).
 
