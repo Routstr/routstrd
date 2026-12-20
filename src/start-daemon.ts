@@ -46,10 +46,27 @@ function readDaemonOutput(offset: number): string {
 const STARTUP_LOG_PREFIX = "[routstrd:start]";
 
 /**
+ * Where startup chatter goes. Callers that auto-start from a command whose
+ * stdout carries data (image bytes, JSON) pass stderr so they stay clean;
+ * an explicit `routstrd start` keeps stdout.
+ */
+export type StartDaemonLogger = (message: string) => void;
+
+export type StartDaemonOptions = {
+  port?: string;
+  host?: string;
+  provider?: string;
+  log?: StartDaemonLogger;
+};
+
+/**
  * Print only explicitly tagged, user-safe progress emitted by the detached
  * daemon. Return the next byte offset so each line is shown exactly once.
  */
-function printStartupProgress(offset: number): {
+function printStartupProgress(
+  offset: number,
+  log: StartDaemonLogger,
+): {
   offset: number;
   lastMessage?: string;
 } {
@@ -76,7 +93,7 @@ function printStartupProgress(offset: number): {
       if (markerIndex === -1) continue;
       const message = line.slice(markerIndex + STARTUP_LOG_PREFIX.length).trim();
       if (message) {
-        console.log(`  ${message}`);
+        log(`  ${message}`);
         lastMessage = message;
       }
     }
@@ -128,8 +145,9 @@ async function healthyDaemonHost(
 }
 
 async function startDaemonUnlocked(
-  options: { port?: string; host?: string; provider?: string },
+  options: StartDaemonOptions,
 ): Promise<void> {
+  const log: StartDaemonLogger = options.log ?? ((message) => console.log(message));
   const args: string[] = [];
   const port = options.port || "8008";
   const host = options.host || "127.0.0.1";
@@ -138,7 +156,7 @@ async function startDaemonUnlocked(
 
   const existingHost = await healthyDaemonHost(port, host);
   if (existingHost) {
-    console.log(`Routstr daemon already running on http://${existingHost}:${port}/v1`);
+    log(`Routstr daemon already running on http://${existingHost}:${port}/v1`);
     return;
   }
 
@@ -197,7 +215,7 @@ async function startDaemonUnlocked(
   for (let i = 0; i < maxPolls; i++) {
     await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
 
-    const progress = printStartupProgress(progressLogOffset);
+    const progress = printStartupProgress(progressLogOffset, log);
     progressLogOffset = progress.offset;
     if (progress.lastMessage) {
       currentPhase = progress.lastMessage
@@ -207,7 +225,7 @@ async function startDaemonUnlocked(
 
     const elapsedMs = Date.now() - startedAt;
     if (elapsedMs >= nextHeartbeatAt) {
-      console.log(
+      log(
         `  Still ${currentPhase} (${formatElapsed(elapsedMs)} elapsed)...`,
       );
       nextHeartbeatAt += heartbeatIntervalMs;
@@ -226,8 +244,8 @@ async function startDaemonUnlocked(
     if (await healthyDaemonHost(port, host)) {
       process.off("SIGINT", abandonOnSignal);
       process.off("SIGTERM", abandonOnSignal);
-      printStartupProgress(progressLogOffset);
-      console.log(
+      printStartupProgress(progressLogOffset, log);
+      log(
         `Routstr daemon started (PID: ${proc.pid}, ${formatElapsed(Date.now() - startedAt)}).`,
       );
       return;
@@ -242,15 +260,16 @@ async function startDaemonUnlocked(
 }
 
 export async function startDaemon(
-  options: { port?: string; host?: string; provider?: string } = {},
+  options: StartDaemonOptions = {},
 ): Promise<void> {
+  const log: StartDaemonLogger = options.log ?? ((message) => console.log(message));
   const port = options.port || "8008";
   const host = options.host || "127.0.0.1";
   const startupTimeoutMs = 10 * 60 * 1000;
 
   const existingHost = await healthyDaemonHost(port, host);
   if (existingHost) {
-    console.log(`Routstr daemon already running on http://${existingHost}:${port}/v1`);
+    log(`Routstr daemon already running on http://${existingHost}:${port}/v1`);
     return;
   }
 

@@ -641,12 +641,15 @@ export function getUserNpub(config: RoutstrdConfig): string | null {
   }
 }
 
-export async function startDaemonProcess(): Promise<void> {
+export async function startDaemonProcess(options: {
+  log?: (message: string) => void;
+} = {}): Promise<void> {
   const config = await loadConfig();
   await startDaemon({
     port: String(config.port || 8008),
     host: config.host || undefined,
     provider: config.provider || undefined,
+    log: options.log,
   });
 }
 
@@ -698,8 +701,24 @@ export async function ensureDaemonRunning(): Promise<void> {
     return;
   }
 
-  console.log("Starting daemon...");
-  await startDaemonProcess();
+  await autoStartDaemon();
+}
+
+/**
+ * Auto-start the local daemon from a command whose stdout may carry data
+ * (`image -o -` bytes, `--json`): all progress goes to stderr. An explicit
+ * `routstrd start` calls `startDaemon` directly and keeps stdout.
+ */
+export type AutoStartDaemon = (options: {
+  log?: (message: string) => void;
+}) => Promise<void>;
+
+export async function autoStartDaemon(
+  start: AutoStartDaemon = startDaemonProcess,
+): Promise<void> {
+  const log = (message: string) => console.error(message);
+  log("Starting daemon...");
+  await start({ log });
 }
 
 export function printCommandOutput(output: unknown): void {

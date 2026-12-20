@@ -1509,6 +1509,61 @@ describe("routstrd image", () => {
     expect(result.stdout).toContain("cat.webp");
   });
 
+  test("numbers a corrected name instead of clobbering an existing file", async () => {
+    const dir = makeTempDir();
+    const existing = join(dir, "cat.webp");
+    writeFileSync(existing, "existing-webp");
+    const webp = Buffer.concat([
+      Buffer.from("RIFF"),
+      Buffer.from([0x24, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBPVP8 "),
+    ]);
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-o", join(dir, "cat.png")],
+      imageProxy([{ b64_json: webp.toString("base64") }]),
+    );
+
+    expect(result.exitCode).toBe(0);
+    // The explicit name may overwrite what it names, but the corrected
+    // `.webp` name was invented here and must not destroy the existing file.
+    expect(readFileSync(existing).toString()).toBe("existing-webp");
+    expect(readFileSync(join(dir, "cat-1.webp"))).toEqual(webp);
+    expect(result.stderr).toContain("already exists");
+    expect(result.stdout).toContain("cat-1.webp");
+  });
+
+  test("protects corrected names in a numbered batch", async () => {
+    const dir = makeTempDir();
+    const first = join(dir, "cat-1.webp");
+    const second = join(dir, "cat-2.webp");
+    writeFileSync(first, "existing-webp-1");
+    writeFileSync(second, "existing-webp-2");
+    const webp = Buffer.concat([
+      Buffer.from("RIFF"),
+      Buffer.from([0x24, 0x00, 0x00, 0x00]),
+      Buffer.from("WEBPVP8 "),
+    ]);
+    const result = await runAgainstProxy(
+      ["image", "a cat", "-n", "2", "-o", join(dir, "cat.png")],
+      imageProxy([
+        { b64_json: webp.toString("base64") },
+        { b64_json: webp.toString("base64") },
+      ]),
+    );
+
+    expect(result.exitCode).toBe(0);
+    // Numbered names built from the caller's `.png` stem are invented too, so
+    // neither may overwrite an unrelated `.webp` file on disk.
+    expect(readFileSync(first).toString()).toBe("existing-webp-1");
+    expect(readFileSync(second).toString()).toBe("existing-webp-2");
+    expect(readFileSync(join(dir, "cat-1-1.webp"))).toEqual(webp);
+    expect(readFileSync(join(dir, "cat-2-1.webp"))).toEqual(webp);
+    expect(result.stderr).toContain("already exists");
+    expect(result.stderr).toContain("WEBP, not PNG");
+    expect(result.stdout).toContain("cat-1-1.webp");
+    expect(result.stdout).toContain("cat-2-1.webp");
+  });
+
   test("retries once without decorations the upstream rejects", async () => {
     const dir = makeTempDir();
     // Venice's images schema rejects `aspect_ratio` with a 400 while accepting
@@ -1607,6 +1662,17 @@ describe("routstrd image", () => {
     expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
   });
 
+  test("--list ignores output-only option validation", async () => {
+    const result = await runAgainstProxy(
+      ["image", "--list", "-o", "-", "-n", "2", "--format", "nonsense"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("image models");
+    expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
+  });
+
   test("lists recommended models first with their group label", async () => {
     const result = await runAgainstProxy(
       ["image", "--list"],
@@ -1662,6 +1728,34 @@ describe("routstrd image", () => {
 
     expect(result.exitCode).toBe(1);
     expect(result.stderr).toContain("A prompt is required");
+    expect(result.requests).toEqual([]);
+  });
+
+  test("rejects malformed counts before touching the daemon", async () => {
+    for (const count of ["2.5", "2abc", "abc", "0", "-1"]) {
+      const result = await runAgainstProxy(
+        ["image", "a cat", "--count", count],
+        imageProxy(),
+        // Unreachable on purpose: a probe would fail with a connection error
+        // instead of the validation message if this ran before validation.
+        { config: { daemonUrl: "http://127.0.0.1:1" } },
+      );
+
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr).toContain("Invalid --count");
+      expect(result.requests).toEqual([]);
+    }
+  });
+
+  test("rejects --count > 1 with stdout output before spending sats", async () => {
+    const result = await runAgainstProxy(
+      ["image", "a cat", "--count", "2", "-o", "-"],
+      imageProxy(),
+      { config: { daemonUrl: "http://127.0.0.1:1" } },
+    );
+
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("--output - can only write one image");
     expect(result.requests).toEqual([]);
   });
 
