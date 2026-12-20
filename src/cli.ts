@@ -2207,6 +2207,16 @@ program
     const outputIsDirectory = options.output
       ? existsSync(options.output) && statSync(options.output).isDirectory()
       : false;
+    // The extension the caller typed, for an explicit file target. Numbered
+    // batches must be named from it rather than from the provider's bytes:
+    // otherwise `-n 2 -o cat.png` returning WebP yields `cat-1.webp` directly
+    // and skips the correction branch below, which is where an invented name
+    // is protected from clobbering an existing file. Directory and generated
+    // names still follow the sniffed format without a correction note.
+    const declaredOutputFormat =
+      options.output && !outputIsDirectory && !options.output.endsWith("/")
+        ? formatFromExtension(options.output)
+        : undefined;
     // One timestamp for the whole batch, so several images share a name stem.
     const stampedAt = new Date();
 
@@ -2243,7 +2253,7 @@ program
       const requested = outputPaths({
         output: options.output,
         count: decoded.length,
-        format: imageFormat,
+        format: declaredOutputFormat ?? imageFormat,
         now: stampedAt,
         outputIsDirectory,
       })[written.length];
