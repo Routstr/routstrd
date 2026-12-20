@@ -716,8 +716,27 @@ describe("decodeImageBase64", () => {
     );
   });
 
+  test("ignores MIME whitespace and trailing padding when sizing", () => {
+    const encoded = Buffer.from("abcd").toString("base64"); // 4 bytes, 2 `=`
+    const wrapped = `${encoded}\r\n`;
+    expect(new TextDecoder().decode(decodeImageBase64(wrapped, 4))).toBe("abcd");
+    // A trailing newline must not hide the padding and inflate the estimate
+    // past the limit, while an over-limit body still throws.
+    expect(() => decodeImageBase64(wrapped, 3)).toThrow(/larger than 3 B/);
+  });
+
   test("shares MAX_IMAGE_BYTES as the ceiling for both image paths", () => {
     expect(MAX_IMAGE_BYTES).toBe(64 * 1024 * 1024);
+  });
+
+  test("defaults to the shared 64 MB ceiling", () => {
+    // String-shaped stand-in large enough to exceed the default limit, so the
+    // default parameter is exercised without allocating 90 MB in the suite.
+    const huge = {
+      length: Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4,
+      charCodeAt: () => 0x41, // 'A'
+    } as unknown as string;
+    expect(() => decodeImageBase64(huge)).toThrow(/larger than 64\.0 MB/);
   });
 });
 

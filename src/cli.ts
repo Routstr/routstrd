@@ -2023,7 +2023,7 @@ program
   ) => {
     // Validate everything the caller controls before touching the daemon, so a
     // typo costs nothing: `ensureDaemonRunning` can start one, and the catalogue
-    // read is a request. `--list` has no prompt.
+    // read is a request. `--list` has no prompt and ignores output options.
     const prompt = options.list ? "" : await readImagePrompt(promptParts);
     if (!options.list && !prompt) {
       console.error('A prompt is required: routstrd image "a red apple on a table"');
@@ -2031,37 +2031,40 @@ program
       process.exit(1);
     }
 
-    // Strict digits: `Number.parseInt` silently turns "2.5" and "2abc" into 2,
-    // so a typo would spend sats on a count the caller never asked for.
-    if (!/^\d+$/.test(options.count)) {
-      console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
-      process.exit(1);
-    }
-    const requestedCount = Number.parseInt(options.count, 10);
-    if (requestedCount < 1) {
-      console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
-      process.exit(1);
-    }
-    if (requestedCount > 10) {
-      console.error(`--count ${requestedCount} is too many for one request; the limit is 10.`);
-      process.exit(1);
-    }
-    if (isStdoutOutput(options.output) && requestedCount > 1) {
-      console.error(
-        `--output - can only write one image; use --count 1 or --output <dir>.`,
-      );
-      process.exit(1);
-    }
+    let requestedCount = 1;
+    let format: OutputFormat = "png";
+    if (!options.list) {
+      // Strict digits: `Number.parseInt` silently turns "2.5" and "2abc" into
+      // 2, so a typo would spend sats on a count the caller never asked for.
+      if (!/^\d+$/.test(options.count)) {
+        console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
+        process.exit(1);
+      }
+      requestedCount = Number.parseInt(options.count, 10);
+      if (requestedCount < 1) {
+        console.error(`Invalid --count '${options.count}': expected a whole number of at least 1.`);
+        process.exit(1);
+      }
+      if (requestedCount > 10) {
+        console.error(`--count ${requestedCount} is too many for one request; the limit is 10.`);
+        process.exit(1);
+      }
+      if (isStdoutOutput(options.output) && requestedCount > 1) {
+        console.error(
+          `--output - can only write one image; use --count 1 or --output <dir>.`,
+        );
+        process.exit(1);
+      }
 
-    let format: OutputFormat;
-    try {
-      format = effectiveFormat({
-        requested: options.format,
-        output: options.output,
-      });
-    } catch (error) {
-      console.error(error instanceof Error ? error.message : String(error));
-      process.exit(1);
+      try {
+        format = effectiveFormat({
+          requested: options.format,
+          output: options.output,
+        });
+      } catch (error) {
+        console.error(error instanceof Error ? error.message : String(error));
+        process.exit(1);
+      }
     }
 
     await ensureDaemonRunning();

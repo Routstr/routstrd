@@ -1662,6 +1662,17 @@ describe("routstrd image", () => {
     expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
   });
 
+  test("--list ignores output-only option validation", async () => {
+    const result = await runAgainstProxy(
+      ["image", "--list", "-o", "-", "-n", "2", "--format", "nonsense"],
+      imageProxy(),
+    );
+
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain("image models");
+    expect(result.requests.some((req) => req.path === "/v1/images/generations")).toBe(false);
+  });
+
   test("lists recommended models first with their group label", async () => {
     const result = await runAgainstProxy(
       ["image", "--list"],

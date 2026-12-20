@@ -580,26 +580,53 @@ export function formatBytes(bytes: number): string {
  */
 export const MAX_IMAGE_BYTES = 64 * 1024 * 1024;
 
+const BASE64_PADDING = 0x3d; // '='
+
+function isBase64Whitespace(code: number): boolean {
+  return (
+    code === 0x20 || // space
+    code === 0x09 || // tab
+    code === 0x0a || // LF
+    code === 0x0d || // CR
+    code === 0x0b || // VT
+    code === 0x0c // FF
+  );
+}
+
 /**
  * Decode one inline base64 image under the same ceiling as a fetched image.
  *
  * A provider controls the base64 string in the response body, so decoding it
  * blindly allocates a second copy of however many bytes it chose to send. The
  * encoded length is checked to estimate the decoded size *before* allocating,
- * so the URL and inline paths share one limit (`MAX_IMAGE_BYTES`).
+ * so the URL and inline paths share one limit (`MAX_IMAGE_BYTES`). Whitespace
+ * (a MIME-wrapped body) is ignored and trailing padding is still counted.
+ *
+ * The returned array views the decoded Buffer instead of copying it, so a
+ * near-limit image does not allocate the decoded bytes twice.
  */
 export function decodeImageBase64(
   data: string,
   limit: number = MAX_IMAGE_BYTES,
 ): Uint8Array {
-  const padding = data.endsWith("==") ? 2 : data.endsWith("=") ? 1 : 0;
-  const decodedSize = Math.floor((data.length * 3) / 4) - padding;
+  let end = data.length;
+  while (end > 0 && isBase64Whitespace(data.charCodeAt(end - 1))) end--;
+  let padding = 0;
+  if (end > 0 && data.charCodeAt(end - 1) === BASE64_PADDING) {
+    padding = end > 1 && data.charCodeAt(end - 2) === BASE64_PADDING ? 2 : 1;
+  }
+  let chars = 0;
+  for (let index = 0; index < end; index++) {
+    if (!isBase64Whitespace(data.charCodeAt(index))) chars++;
+  }
+  const decodedSize = Math.floor((chars * 3) / 4) - padding;
   if (decodedSize > limit) {
     throw new Error(
       `The inline image is larger than ${formatBytes(limit)}; refusing to decode it.`,
     );
   }
-  return new Uint8Array(Buffer.from(data, "base64"));
+  const buffer = Buffer.from(data, "base64");
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
 }
 
 /**

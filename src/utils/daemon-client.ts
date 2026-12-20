@@ -701,10 +701,24 @@ export async function ensureDaemonRunning(): Promise<void> {
     return;
   }
 
-  // Auto-start progress goes to stderr: the command that triggered it may be
-  // piping binary to stdout (`image -o -`) or printing JSON (`--json`).
-  console.error("Starting daemon...");
-  await startDaemonProcess({ log: (message) => console.error(message) });
+  await autoStartDaemon();
+}
+
+/**
+ * Auto-start the local daemon from a command whose stdout may carry data
+ * (`image -o -` bytes, `--json`): all progress goes to stderr. An explicit
+ * `routstrd start` calls `startDaemon` directly and keeps stdout.
+ */
+export type AutoStartDaemon = (options: {
+  log?: (message: string) => void;
+}) => Promise<void>;
+
+export async function autoStartDaemon(
+  start: AutoStartDaemon = startDaemonProcess,
+): Promise<void> {
+  const log = (message: string) => console.error(message);
+  log("Starting daemon...");
+  await start({ log });
 }
 
 export function printCommandOutput(output: unknown): void {
