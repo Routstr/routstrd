@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   buildImageRequest,
+  decodeImageBase64,
   effectiveFormat,
   extensionFor,
   findUsageRow,
@@ -24,6 +25,7 @@ import {
   sniffImageFormat,
   sortImageModelsByRecommendation,
   strippableFields,
+  unusedOutputPath,
   withFormatExtension,
   type ImageModel,
   type ImageModelCuration,
@@ -691,6 +693,70 @@ describe("findUsageRow", () => {
     expect(findUsageRow(undefined, "x", 0)).toBeUndefined();
     expect(findUsageRow({}, "x", 0)).toBeUndefined();
     expect(findUsageRow([null, "row", { modelId: "x" }], "x", 0)).toBeUndefined();
+  });
+});
+
+describe("decodeImageBase64", () => {
+  test("decodes bytes within the limit", () => {
+    const bytes = decodeImageBase64(Buffer.from("abcd").toString("base64"), 4);
+    expect(new TextDecoder().decode(bytes)).toBe("abcd");
+  });
+
+  test("refuses decoded bytes over the limit before decoding", () => {
+    const encoded = Buffer.from("abcdefgh").toString("base64");
+    expect(() => decodeImageBase64(encoded, 4)).toThrow(/larger than 4 B/);
+  });
+
+  test("accounts for base64 padding at the boundary", () => {
+    // Three bytes encode without padding; four encode with one `=`.
+    expect(() => decodeImageBase64("YWJj", 4)).not.toThrow();
+    expect(() => decodeImageBase64(Buffer.from("abcd").toString("base64"), 4)).not.toThrow();
+    expect(() => decodeImageBase64(Buffer.from("abcde").toString("base64"), 4)).toThrow(
+      /larger than 4 B/,
+    );
+  });
+
+  test("ignores MIME whitespace and trailing padding when sizing", () => {
+    const encoded = Buffer.from("abcd").toString("base64"); // 4 bytes, 2 `=`
+    const wrapped = `${encoded}\r\n`;
+    expect(new TextDecoder().decode(decodeImageBase64(wrapped, 4))).toBe("abcd");
+    // A trailing newline must not hide the padding and inflate the estimate
+    // past the limit, while an over-limit body still throws.
+    expect(() => decodeImageBase64(wrapped, 3)).toThrow(/larger than 3 B/);
+  });
+
+  test("shares MAX_IMAGE_BYTES as the ceiling for both image paths", () => {
+    expect(MAX_IMAGE_BYTES).toBe(64 * 1024 * 1024);
+  });
+
+  test("defaults to the shared 64 MB ceiling", () => {
+    // String-shaped stand-in large enough to exceed the default limit, so the
+    // default parameter is exercised without allocating 90 MB in the suite.
+    const huge = {
+      length: Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4,
+      charCodeAt: () => 0x41, // 'A'
+    } as unknown as string;
+    expect(() => decodeImageBase64(huge)).toThrow(/larger than 64\.0 MB/);
+  });
+});
+
+describe("unusedOutputPath", () => {
+  test("keeps a free path unchanged", () => {
+    expect(unusedOutputPath("cat.webp", () => false)).toBe("cat.webp");
+  });
+
+  test("numbers the stem when the path is taken", () => {
+    const taken = new Set(["cat.webp", "cat-1.webp"]);
+    expect(unusedOutputPath("cat.webp", (path) => taken.has(path))).toBe(
+      "cat-2.webp",
+    );
+  });
+
+  test("preserves a multi-dot directory path", () => {
+    const taken = new Set(["/tmp/my.dir/cat.webp"]);
+    expect(unusedOutputPath("/tmp/my.dir/cat.webp", (path) => taken.has(path))).toBe(
+      "/tmp/my.dir/cat-1.webp",
+    );
   });
 });
 

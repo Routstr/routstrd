@@ -256,7 +256,8 @@ on the daemon wallet instead of the client you named.
 An image the provider returns as a URL is fetched over http(s) only and capped
 at 64 MB (read in chunks, so an endless stream is cut off rather than buffered);
 loopback and private addresses are allowed, because a provider node you run
-yourself answers with its own local URL.
+yourself answers with its own local URL. Inline `b64_json` images share the same
+64 MB ceiling and are refused before decoding.
 
 A prompt of `-` reads stdin, so a long prompt can survive shell quoting:
 
@@ -275,7 +276,9 @@ returns WebP for a plain prompt), so the container is sniffed from the magic
 number and the extension matches what was actually written. A name that
 disagrees with the content is corrected rather than left lying — `-o cat.png`
 holding WebP is written as `cat.webp` with a note on stderr, since the caller
-typed the old name. Several images get `-1`, `-2`, … before the extension rather
+typed the old name. A corrected name that already exists is numbered
+(`cat-1.webp`) instead of overwriting the unrelated file; an explicit name still
+overwrites what it names. Several images get `-1`, `-2`, … before the extension rather
 than overwriting one file, a directory target (`-o out/`) receives
 `rout-image-<timestamp>-<n>.<ext>`, and a path with no extension gets one.
 
