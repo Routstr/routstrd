@@ -278,8 +278,10 @@ describe("funding cancellation boundaries", () => {
     blocker.release(); await blocker.pending; await Promise.all([first, live]);
     expect(attempts).toHaveLength(2);
     await expect(attempts[0]).rejects.toMatchObject({ name: "AbortError" });
-    expect(await attempts[1]).toMatchObject({ success: true, toppedUpAmount: 7 });
-    expect(ctx.sendToken.mock.calls.map((call) => call[1])).toEqual([1, 7]);
+    // Proportional sizing: required 5 sats, max target 15 (3x); the wallet has
+    // 1000 sats, so the balance fraction does not cap the deposit below 15.
+    expect(await attempts[1]).toMatchObject({ success: true, toppedUpAmount: 15 });
+    expect(ctx.sendToken.mock.calls.map((call) => call[1])).toEqual([1, 15]);
     expect(deposit).toHaveBeenCalledTimes(1);
   });
 
