@@ -46,6 +46,9 @@ describe("confidentialErrorStatus", () => {
       expect(confidentialErrorStatus(e)?.status).toBe(502);
     }
   });
+  test("a provider connection lost during the answer is a bad gateway", () => {
+    expect(confidentialErrorStatus(new ConfidentialError("upstream_lost", "x"))).toEqual({ status: 502, code: "upstream_lost" });
+  });
   test("other errors are not mapped", () => {
     expect(confidentialErrorStatus(new Error("boom"))).toBeUndefined();
     expect(confidentialErrorStatus(Object.assign(new Error("x"), { code: "ECONNRESET" }))).toBeUndefined();

@@ -3627,6 +3627,8 @@ const CONFIDENTIAL_UPSTREAM_CODES = new Set([
   "receipt_verification",
   "response_verification",
   "timeout",
+  // The provider's connection broke before the answer was complete: charged.
+  "upstream_lost",
 ]);
 
 /** `confidentialUpstream.http` → the SDK's framing choice (anything else: `auto`). */
