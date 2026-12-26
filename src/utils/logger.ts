@@ -61,11 +61,46 @@ export function resolveLogLevel(
     : fallback;
 }
 
+/**
+ * Text from elsewhere (a node's error message) for one log line: CR, LF and
+ * the other control and line-separator characters are escaped, so the text
+ * cannot end the line and forge another one.
+ */
+export function oneLine(text: unknown): string {
+  return String(text).replace(/[\u0000-\u0008\u000a-\u001f\u007f\u0085\u2028\u2029]/g, (c) =>
+    c === "\n" ? "\\n" : c === "\r" ? "\\r" : `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 export function isLevelEnabled(level: LogLevel, minLevel: LogLevel): boolean {
   return LEVEL_RANK[level] >= LEVEL_RANK[minLevel];
 }
 
 type LogSink = (logsDir: string, level: string, ...args: unknown[]) => void;
+
+/**
+ * The text of one log entry. No argument may end the line: a node's text
+ * reaches the log through the SDK's own messages too.
+ */
+export function logMessage(args: unknown[]): string {
+  return args
+    .map((a) => {
+      if (a instanceof Error) {
+        // The stack repeats the message; its frames come from this process.
+        const frames = a.stack?.split("\n").filter((l) => /^\s+at /.test(l)).map(oneLine) ?? [];
+        return [oneLine(a.message), ...frames].join("\n");
+      }
+      if (typeof a === "object") {
+        try {
+          return oneLine(JSON.stringify(a));
+        } catch {
+          return oneLine(String(a));
+        }
+      }
+      return oneLine(String(a));
+    })
+    .join(" ");
+}
 
 // NOTE: writes are synchronous on purpose — the daemon calls process.exit()
 // right after logger.error(...) on fatal paths, and async writes were being
@@ -74,21 +109,7 @@ function writeLog(logsDir: string, level: string, ...args: unknown[]) {
   if (isTest) return;
   ensureDir(logsDir);
   const timestamp = new Date().toISOString();
-  const message = args
-    .map((a) => {
-      if (a instanceof Error) {
-        return `${a.message}${a.stack ? `\n${a.stack}` : ""}`;
-      }
-      if (typeof a === "object") {
-        try {
-          return JSON.stringify(a);
-        } catch {
-          return String(a);
-        }
-      }
-      return String(a);
-    })
-    .join(" ");
+  const message = logMessage(args);
   const line = `[${timestamp}] [${level}] ${message}\n`;
   const logFile = getLogFileForDate(logsDir, new Date(timestamp));
   try {

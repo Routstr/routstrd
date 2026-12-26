@@ -34,7 +34,7 @@ import {
   type ModelPathsOutput,
   warmCost,
 } from "../utils/model-paths";
-import type { ModelProviderInfo } from "../utils/model-providers";
+import { longPromptRates, type ModelProviderInfo } from "../utils/model-providers";
 
 export type { ModelProviderInfo } from "../utils/model-providers";
 
@@ -497,6 +497,7 @@ export function createModelService(
           readAdvertised: entry.rates.cacheReadSource === "advertised",
           writeAdvertised: entry.rates.cacheWriteSource === "advertised",
         },
+        longPrompts: longPromptRates(entry.model),
       },
     }));
 

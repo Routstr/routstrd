@@ -3,6 +3,7 @@ import {
   elideNodeLabel,
   formatModelProviders,
   formatNodeProviderCell,
+  longPromptRates,
   NODE_LABEL_HEAD,
   NODE_LABEL_MAX,
   NODE_LABEL_TAIL,
@@ -357,5 +358,42 @@ describe("formatModelProviders", () => {
     );
     expect(out).toContain("https://old-daemon.example/");
     expect(out).toContain("200.00");
+  });
+});
+
+describe("long-prompt rates", () => {
+  const listed = [
+    { up_to_tokens: null, prompt: 0.00064, completion: 0.00128 },
+    { up_to_tokens: 200_000, prompt: 0.00016, completion: 0.00032 },
+    { up_to_tokens: 1_000_000, prompt: 0.00032, completion: 0.00064 },
+  ];
+
+  it("each listed set starts where the one before it ends", () => {
+    expect(longPromptRates({ sats_pricing_tiers: listed })).toEqual([
+      { above: 200_000, prompt: 0.00032, completion: 0.00064 },
+      { above: 1_000_000, prompt: 0.00064, completion: 0.00128 },
+    ]);
+  });
+
+  it("one set of rates, none, or a malformed list counts as none", () => {
+    for (const tiers of [undefined, null, [], [listed[0]], [listed[1], { up_to_tokens: null }], [null, null], "x"]) {
+      expect(longPromptRates({ sats_pricing_tiers: tiers })).toBeUndefined();
+    }
+    expect(longPromptRates(null)).toBeUndefined();
+  });
+
+  it("are shown under the table, only for the nodes that have them", () => {
+    const plain = provider();
+    const long = { ...plain, baseUrl: "https://long.example/", pricing: { ...plain.pricing, longPrompts: longPromptRates({ sats_pricing_tiers: listed }) } };
+    const out = formatModelProviders(model({ providers: [plain, long] }));
+    expect(out).toContain(
+      [
+        "  Long prompts have other rates, for all tokens of the request:",
+        "    https://long.example/",
+        "      over 200,000 prompt tokens: Prompt 320.00, Completion 640.00",
+        "      over 1,000,000 prompt tokens: Prompt 640.00, Completion 1280.00",
+      ].join("\n"),
+    );
+    expect(formatModelProviders(model({ providers: [plain] }))).not.toContain("Long prompts");
   });
 });
