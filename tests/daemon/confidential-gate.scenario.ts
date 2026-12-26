@@ -1,7 +1,7 @@
 // Scenario runner for confidential-gate.test.ts (isolated bun process with
 // ROUTSTRD_DIR set before module evaluation, like auto-refresh.scenario.ts).
-import { createServer, request } from "http";
-import type { AddressInfo } from "net";
+import { createServer } from "http";
+import { connect, type AddressInfo } from "net";
 
 const { createDaemonRequestHandler } = await import("../../src/daemon/http/index");
 
@@ -39,6 +39,7 @@ async function post(
   path: string,
   verify: string = "confidential",
   extraHeaders: Record<string, string> = {},
+  extraBody: Record<string, unknown> = {},
 ): Promise<{ status: number; body: string }> {
   const server = createServer(createDaemonRequestHandler(deps as never));
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -54,6 +55,7 @@ async function post(
       body: JSON.stringify({
         model: "m",
         messages: [{ role: "user", content: "SENTINEL-PROMPT" }],
+        ...extraBody,
       }),
     });
     return { status: res.status, body: await res.text() };
@@ -150,26 +152,18 @@ for (const deps of [stubDeps, enabled]) {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   const repeated = await new Promise<{ status: number; body: string }>((resolve, reject) => {
     const body = JSON.stringify({ model: "m", messages: [{ role: "user", content: "SENTINEL-PROMPT" }] });
-    const rq = request(
-      {
-        host: "127.0.0.1",
-        port: (server.address() as AddressInfo).port,
-        method: "POST",
-        path: "/v1/chat/completions",
-        headers: {
-          "Content-Type": "application/json",
-          "x-routstr-verify": "confidential",
-          "x-routstr-reuse-scope": ["conv-1", "conv-2"],
-        },
-      },
-      (res) => {
-        let b = "";
-        res.on("data", (c) => (b += c));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: b }));
-      },
+    // Over a socket: Bun before 1.4 sends an array header's last value only.
+    const socket = connect((server.address() as AddressInfo).port, "127.0.0.1");
+    let raw = "";
+    socket.on("data", (c) => (raw += c));
+    socket.on("error", reject);
+    socket.on("close", () => resolve({ status: Number(raw.split(" ")[1] ?? 0), body: raw }));
+    socket.write(
+      "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n" +
+        "Content-Type: application/json\r\nx-routstr-verify: confidential\r\n" +
+        "x-routstr-reuse-scope: conv-1\r\nx-routstr-reuse-scope: conv-2\r\n" +
+        `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`,
     );
-    rq.on("error", reject);
-    rq.end(body);
   });
   server.close();
   assert(repeated.status === 400, `repeated reuse scope: status ${repeated.status}, body ${repeated.body}`);
@@ -247,6 +241,39 @@ for (const deps of [stubDeps, enabled]) {
   );
   assert(r.status === 402, `refused with 402: status ${r.status}, body ${r.body}`);
   assert((JSON.parse(r.body) as { error_type?: string }).error_type === "request_refused", `refused with 402: body ${r.body}`);
+}
+
+// "stream": false: the completion the SDK put together reaches the caller
+// whole, after the SDK read it for its accounting (a clone, after `body` was
+// touched: Bun before 1.4 empties a string body there, hence the SDK's stream).
+{
+  const completion = JSON.stringify({ object: "chat.completion", choices: [{ message: { content: "x".repeat(200_000) } }] });
+  const kept: Response[] = [];
+  const r = await post(
+    {
+      ...enabled,
+      routeRequests: async () => {
+        const answer = new Response(
+          new ReadableStream({
+            start(c) {
+              c.enqueue(new TextEncoder().encode(completion));
+              c.close();
+            },
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+        assert(answer.body, "no body");
+        await answer.clone().json();
+        kept.push(answer.clone());
+        return answer;
+      },
+    },
+    "/v1/chat/completions",
+    "confidential",
+    {},
+    { stream: false },
+  );
+  assert(r.status === 200 && r.body === completion, `stream false: status ${r.status}, ${r.body.length} bytes`);
 }
 
 // A stream that fails before its first byte is an error, not an empty 200.

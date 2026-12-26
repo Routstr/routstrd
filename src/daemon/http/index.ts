@@ -9,7 +9,6 @@ import { normalizeOfflineSweepMintUrl } from "../wallet/offline-sweep";
 import { hasPendingTopUp } from "../wallet/topup-pending";
 import { createHash, randomBytes } from "crypto";
 import { type IncomingMessage, type ServerResponse } from "http";
-import { Readable } from "stream";
 import { StringDecoder } from "node:string_decoder";
 import {
   routeRequests,
@@ -44,6 +43,7 @@ import { inspectParkedTokens, recoverParkedTokens } from "../wallet/parked-token
 import { getClientsFromStore } from "../../utils/clients";
 import { getTimeWindowStart, getUsageSummary, parseTimeWindow } from "./usage-summary";
 import { createUsageCalendar } from "./usage-calendar";
+import { pipeBody } from "./pipe-body";
 import { applyDefaultOutputTokenLimit } from "./request-body";
 import {
   declaredBodyBytes,
@@ -3403,34 +3403,12 @@ export function createDaemonRequestHandler(deps: {
         return;
       }
 
-      const nodeReadable = Readable.fromWeb(response.body as any);
-      const cancelBody = () => nodeReadable.destroy();
-      abortController.signal.addEventListener("abort", cancelBody, { once: true });
-      await new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          resolve();
-        };
-        const fail = (err: unknown) => {
-          if (settled) return;
-          settled = true;
-          reject(err);
-        };
-        res.once("finish", finish);
-        res.once("close", () => { nodeReadable.destroy(); finish(); });
-        res.once("error", fail);
-        // A body error rejects; the catch below answers with an error status
-        // when nothing was written yet, and otherwise destroys the response,
-        // so a stream the SDK aborts after its first byte (a confidential
-        // settlement check that failed: proof, receipt, usage or cost) never
-        // ends cleanly.
-        nodeReadable.once("error", fail);
-        nodeReadable.pipe(res);
-      });
-
-      abortController.signal.removeEventListener("abort", cancelBody);
+      // A body error rejects; the catch below answers with an error status
+      // when nothing was written yet, and otherwise destroys the response,
+      // so a stream the SDK aborts after its first byte (a lost session, or a
+      // confidential settlement check that failed: proof, receipt, usage or
+      // cost) never ends cleanly, nor stays open.
+      await pipeBody(response.body, res, abortController.signal);
       if (finalize) {
         try {
           await finalize();
