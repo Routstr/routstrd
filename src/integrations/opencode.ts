@@ -1,13 +1,16 @@
 /**
  * OpenCode integration: writes the native v2 `providers.routstr` block.
  *
- * Two things are derived per model instead of curated:
+ * Three things are derived per model instead of curated:
  *   - `package`, because OpenCode selects the API shape (chat/completions,
  *     responses, messages) with a runtime package (see OPENCODE_PACKAGES), and
  *     the model family is the only signal for the two single-shape families;
  *   - `variants`, the reasoning-effort choices OpenCode offers in `/models` and
  *     cycles with ctrl+t, derived from the daemon's per-model allowlist (see
- *     deriveOpenCodeVariants).
+ *     deriveOpenCodeVariants);
+ *   - `limit.context` / `limit.output`, projected from the daemon's published
+ *     context window and completion limit (see deriveOpenCodeLimit). Without
+ *     them OpenCode falls back to its 200k/32k custom-model defaults.
  * Every other key in a model entry stays user-curated and survives a refresh.
  */
 import { existsSync, mkdirSync } from "fs";
@@ -72,6 +75,13 @@ export type OpenCodeVariant = {
   body?: Record<string, unknown>;
 };
 
+export type OpenCodeModelLimit = {
+  context?: number;
+  input?: number;
+  output?: number;
+  [key: string]: unknown;
+};
+
 export type OpenCodeModelEntry = {
   /** Display name shown in the model picker. */
   name: string;
@@ -85,7 +95,12 @@ export type OpenCodeModelEntry = {
    * when there is one, otherwise whatever the user curated is left untouched.
    */
   variants?: OpenCodeVariant[];
-  /** Anything else the user curated (limit, capabilities, ...). */
+  /**
+   * Context and output limits. Derived from the daemon's published metadata
+   * when present; other limit fields (such as `input`) remain user-curated.
+   */
+  limit?: OpenCodeModelLimit;
+  /** Anything else the user curated (capabilities, ...). */
   [key: string]: unknown;
 };
 
@@ -224,18 +239,62 @@ export function deriveOpenCodeVariants(
   return variants.length > 0 ? variants : null;
 }
 
+const positiveNumberOrUndefined = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+
+/**
+ * Build OpenCode's per-model `limit` from the daemon's published metadata.
+ *
+ * OpenCode's schema expects `limit.context` and `limit.output`; when a custom
+ * provider model omits them it fills in its own 200k/32k defaults, which
+ * truncates long-context models such as deepseek-v4.1-flash (1M). The daemon
+ * publishes the real values as `context_length` (with `top_provider` as a
+ * fallback) and `top_provider.max_completion_tokens`. Fields the daemon does
+ * not publish (for example a curated `limit.input`) are preserved, while a
+ * daemon value replaces a stale curated context/output.
+ */
+export function deriveOpenCodeLimit(
+  model: RoutstrModel,
+  previousLimit?: unknown,
+): OpenCodeModelLimit | undefined {
+  const curated =
+    previousLimit !== null &&
+    typeof previousLimit === "object" &&
+    !Array.isArray(previousLimit)
+      ? { ...(previousLimit as OpenCodeModelLimit) }
+      : {};
+
+  const context =
+    positiveNumberOrUndefined(model.context_length) ??
+    positiveNumberOrUndefined(model.top_provider?.context_length);
+  const output = positiveNumberOrUndefined(
+    model.top_provider?.max_completion_tokens,
+  );
+
+  if (context !== undefined) curated.context = context;
+  if (output !== undefined) curated.output = output;
+
+  return Object.keys(curated).length > 0 ? curated : undefined;
+}
+
 /**
  * Project one daemon model onto an opencode.json models entry.
  *
  * `previous` is the entry already in the file. OpenCode's model map is the only
- * place a user can curate fields the daemon does not publish (limits,
- * capabilities, ...), so those keys survive a refresh. Two keys are derived
- * every pass instead:
+ * place a user can curate fields the daemon does not publish (capabilities,
+ * custom limit bounds, ...), so those keys survive a refresh. Three things are
+ * derived every pass instead:
  *   - `package` is rewritten by `resolveOpenCodePackage`, so a stale pin cannot
  *     keep sending a model to the wrong endpoint unnoticed;
  *   - `variants` is replaced wholesale whenever the daemon publishes an
  *     allowlist, so a level the model no longer accepts cannot linger in the
- *     picker.
+ *     picker;
+ *   - `limit.context` / `limit.output` are projected from the daemon's
+ *     published limits, so OpenCode does not fall back to 200k/32k when the
+ *     model advertises a larger window. Curated fields the daemon does not
+ *     publish survive.
  *
  * Curated variants are a trade-off: opencode's model schema allows only
  * `id/settings/headers/body` on a variant (`additionalProperties: false`), so
@@ -257,6 +316,10 @@ export function buildOpenCodeModelEntry(
   const pkg = resolveOpenCodePackage(model.id, previous?.package);
   if (pkg === undefined) delete entry.package;
   else entry.package = pkg;
+
+  const limit = deriveOpenCodeLimit(model, previous?.limit);
+  if (limit === undefined) delete entry.limit;
+  else entry.limit = limit;
 
   const variants = deriveOpenCodeVariants(
     model,

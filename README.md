@@ -676,8 +676,13 @@ package, so the integration pins it per model: `claude*` models go to
 `{root}/messages` and `gpt-*` models to `{root}/responses` (the same families
 the pi integration pins), and every other model uses `{root}/chat/completions`,
 the provider default. A `package` you curate by hand on a model outside those
-two families survives a refresh, as do the other keys you add to a model entry
-(`limit`, `capabilities`, ...).
+two families survives a refresh, as do other keys you add to a model entry
+(`capabilities`, ...). Each model's `limit.context` and `limit.output` are
+projected from the daemon's advertised `context_length` and
+`top_provider.max_completion_tokens`, so OpenCode uses the real window (for
+example 1M for `deepseek-v4.1-flash`) instead of its 200k/32k custom-model
+defaults; curated limit fields the daemon does not publish (such as
+`limit.input`) survive, while a published value replaces a stale curated one.
 
 Reasoning-effort `variants` are derived per model from the daemon's published
 `reasoning.supported_efforts` allowlist (the same metadata the pi integration

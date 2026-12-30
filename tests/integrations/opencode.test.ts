@@ -215,7 +215,7 @@ describe("installOpencodeIntegration", () => {
             models: {
               "glm-5.3": {
                 name: "stale name",
-                limit: { context: 1000, output: 100 },
+                limit: { context: 1000, input: 50000, output: 100 },
                 capabilities: { tools: true },
               },
             },
@@ -234,9 +234,40 @@ describe("installOpencodeIntegration", () => {
     const { models } = readProvider(configPath);
     expect(models["glm-5.3"]).toEqual({
       name: "Z.ai: GLM 5.3",
-      limit: { context: 1000, output: 100 },
+      limit: { context: 262144, input: 50000, output: 100 },
       capabilities: { tools: true },
     });
+  });
+
+  it("writes the daemon's context and output limits", async () => {
+    const configPath = tempConfigPath();
+    await installOpencodeIntegration(
+      CONFIG,
+      "key",
+      makeIntegration(configPath),
+      {
+        ...MOCK_DEPS,
+        callDaemon: async () => ({
+          output: {
+            models: [
+              {
+                id: "deepseek-v4.1-flash",
+                name: "DeepSeek V4.1 Flash",
+                context_length: 1048576,
+                top_provider: {
+                  context_length: 1048576,
+                  max_completion_tokens: 393216,
+                },
+              },
+            ],
+          },
+        }),
+      },
+    );
+
+    expect(
+      readProvider(configPath).models["deepseek-v4.1-flash"]?.limit,
+    ).toEqual({ context: 1048576, output: 393216 });
   });
 
   it("replaces a stale hand-curated package on claude* models", async () => {
@@ -352,6 +383,76 @@ describe("buildOpenCodeModelEntry", () => {
 
     expect(entry.name).toBe("glm-5.3");
     expect(entry.package).toBeUndefined();
+  });
+
+  it("projects the daemon's context and completion limits", () => {
+    const entry = buildOpenCodeModelEntry(
+      model({
+        id: "deepseek-v4.1-flash",
+        context_length: 1048576,
+        top_provider: {
+          context_length: 1048576,
+          max_completion_tokens: 393216,
+        },
+      }),
+    );
+
+    expect(entry.limit).toEqual({ context: 1048576, output: 393216 });
+  });
+
+  it("falls back to top_provider.context_length and ignores nonpositive limits", () => {
+    expect(
+      buildOpenCodeModelEntry(
+        model({
+          id: "glm-5.3",
+          top_provider: { context_length: 1000000 },
+        }),
+      ).limit,
+    ).toEqual({ context: 1000000 });
+
+    expect(
+      buildOpenCodeModelEntry(
+        model({
+          id: "glm-5.3",
+          context_length: 0,
+          top_provider: {
+            context_length: 0,
+            max_completion_tokens: 0,
+          },
+        }),
+      ).limit,
+    ).toBeUndefined();
+  });
+
+  it("preserves curated limit fields and replaces stale derived values", () => {
+    const entry = buildOpenCodeModelEntry(
+      model({
+        id: "deepseek-v4.1-flash",
+        context_length: 1048576,
+        top_provider: { max_completion_tokens: 393216 },
+      }),
+      {
+        name: "stale",
+        limit: { context: 200000, input: 50000, output: 32000, custom: true },
+      },
+    );
+
+    expect(entry.limit).toEqual({
+      context: 1048576,
+      input: 50000,
+      output: 393216,
+      custom: true,
+    });
+  });
+
+  it("keeps a curated limit when the daemon publishes no limits", () => {
+    const curated = { context: 1000, input: 200, output: 100 };
+    const entry = buildOpenCodeModelEntry(model({ id: "glm-5.3" }), {
+      name: "GLM",
+      limit: curated,
+    });
+
+    expect(entry.limit).toEqual(curated);
   });
 });
 
