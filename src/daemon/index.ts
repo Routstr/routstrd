@@ -1,3 +1,7 @@
+// Must stay the first import: @peculiar/x509 (the SDK's confidential TLS client)
+// needs it before tsyringe loads, and the bundler runs that package's own import
+// of it too late in dist/.
+import "reflect-metadata";
 import { createServer } from "http";
 import { existsSync, unlinkSync } from "fs";
 import {
@@ -15,7 +19,13 @@ import {
 // against a different copy than the transport it is handed. ModelManager
 // here is BunModelManager, which gives persistent Nostr event storage
 // (eventStoreDbPath) its SQLite-backed factory.
-import { ModelManager, createBunSqliteRequestLifecycleDriver, createEnclavaTransport } from "@routstr/sdk/bun";
+import {
+  ModelManager,
+  closeConfidentialConnections,
+  drainConfidentialConnections,
+  createBunSqliteRequestLifecycleDriver,
+  createEnclavaTransport,
+} from "@routstr/sdk/bun";
 import { initializeDaemonLifecycle } from "./request-lifecycle";
 import { primeEnclavaOrLog as runPrimingOrLog, primeEnclavaProviders as reportPriming } from "./enclava";
 import type { SdkLogger } from "@routstr/sdk/bun";
@@ -65,6 +75,7 @@ import { createTopUpSweep } from "./wallet/topup-sweep";
 import { createModelService } from "./models";
 import { resolveDaemonIdentity } from "./identity";
 import { createDaemonRequestHandler } from "./http";
+import { createShutdown } from "./shutdown";
 import { FileRequestResponseLogSink } from "./request-response-log-sink";
 import { formatModelRefreshSummary, refreshModelsAndIntegrations } from "../integrations";
 import { RoutstrClient } from "@routstr/sdk/bun";
@@ -94,6 +105,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
   // arrives before the full shutdown path is wired, process.exit() still runs
   // the synchronous PID-lock exit hooks registered by claimPidFile.
   let shutdownDaemon: () => void = () => process.exit(0);
+  let isStopping: () => boolean = () => false;
   const shutdownForSignal = (signal: NodeJS.Signals) => {
     logger.log(`Received ${signal}; shutting down...`);
     shutdownDaemon();
@@ -308,6 +320,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       provider,
       server,
       shutdown: () => shutdownDaemon(),
+      isStopping: () => isStopping(),
       store,
       walletClient,
       walletAdapter,
@@ -325,6 +338,7 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
       refreshProvidersAndModels,
       mode: config.mode || "apikeys",
       autoModelPath: config.autoModelPath === true,
+      confidentialUpstream: config.confidentialUpstream,
       maxTokens: config.maxTokens ?? 64000,
       maxRequestBytes: config.maxRequestBytes,
       routstrPubkey: config.routstrPubkey,
@@ -566,11 +580,14 @@ export async function runDaemon(argv: string[] = process.argv): Promise<void> {
     });
   });
 
-  shutdownDaemon = () => {
-    server.close(() => {
-      void disposeWallet().finally(() => process.exit(0));
-    });
-  };
+  ({ shutdown: shutdownDaemon, stopping: isStopping } = createShutdown({
+    server,
+    drainConfidential: drainConfidentialConnections,
+    closeConfidential: closeConfidentialConnections,
+    disposeWallet,
+    exit: () => process.exit(0),
+    log: (message) => logger.log(message),
+  }));
 
   // Without this a listen failure only reaches uncaughtException, which logs and
   // returns, leaving the daemon alive holding the wallet locks with no listener.

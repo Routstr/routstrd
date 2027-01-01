@@ -36,6 +36,31 @@ export interface ModelProviderPricing {
    * table shows the node as advertising none instead of crashing.
    */
   cache?: ModelProviderCachePricing;
+  /** Rates of long prompts, lowest threshold first; absent when one set of rates holds for every prompt. */
+  longPrompts?: LongPromptRates[];
+}
+
+/** The rates (sats per token) of a whole request whose prompt is longer than `above` tokens. */
+export interface LongPromptRates {
+  above: number;
+  prompt: number;
+  completion: number;
+}
+
+/**
+ * The long-prompt rates a node lists for a model (`sats_pricing_tiers`: sets
+ * of rates that hold up to and including `up_to_tokens`, null for the last):
+ * each set starts where the one before it ends. The first set is the ordinary
+ * rates. Anything malformed counts as none.
+ */
+export function longPromptRates(model: unknown): LongPromptRates[] | undefined {
+  const tiers = (model as { sats_pricing_tiers?: unknown } | null)?.sats_pricing_tiers;
+  if (!Array.isArray(tiers)) return undefined;
+  const end = (t: any): number => (typeof t?.up_to_tokens === "number" ? t.up_to_tokens : Infinity);
+  const ordered = [...tiers].sort((a, b) => (end(a) < end(b) ? -1 : end(a) > end(b) ? 1 : 0));
+  const rates = ordered.slice(1).map((t, i) => ({ above: end(ordered[i]), prompt: t?.prompt, completion: t?.completion }));
+  const usable = rates.every((r) => [r.above, r.prompt, r.completion].every((v) => typeof v === "number" && Number.isFinite(v) && v >= 0));
+  return rates.length > 0 && usable ? rates : undefined;
 }
 
 /** Cache rates a node publishes, plus whether it published them at all. */
@@ -308,6 +333,19 @@ export function formatModelProviders(model: ModelWithProviders): string {
       : "  ✓ enabled",
     "  - the node advertises no cache rate, so cache tokens are billed at the prompt rate",
   );
+
+  const long = model.providers.filter((provider) => provider.pricing.longPrompts?.length);
+  if (long.length > 0) {
+    lines.push("", "  Long prompts have other rates, for all tokens of the request:");
+    for (const provider of long) {
+      lines.push(`    ${truncateMiddle(provider.baseUrl)}`);
+      for (const r of provider.pricing.longPrompts!) {
+        lines.push(
+          `      over ${r.above.toLocaleString("en-US")} prompt tokens: ${HEADERS.prompt} ${satsPerMillion(r.prompt)}, ${HEADERS.completion} ${satsPerMillion(r.completion)}`,
+        );
+      }
+    }
+  }
 
   return lines.join("\n");
 }

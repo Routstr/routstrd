@@ -86,8 +86,9 @@ export async function waitForDaemonToExit(
   // Phase 2: the process stays alive while it finishes ongoing requests and
   // disposes of the wallet. The wallet PID lock is released only right before
   // the process exits, so wait for it (or for the recorded PID to die). Both
-  // progress messages offer 'kill -9 <PID>': only SIGKILL interrupts a stuck
-  // drain — a plain SIGTERM just re-runs the same graceful shutdown.
+  // progress messages offer 'kill -9 <PID>', which also ends a daemon that is
+  // stuck. (A plain SIGTERM after /stop ends the drain without waiting, see
+  // daemon/shutdown.ts.)
   const drainStartedAt = Date.now();
   const drainDeadline = drainStartedAt + drainTimeoutMs;
   let drainAnnounced = false;
