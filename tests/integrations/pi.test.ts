@@ -207,6 +207,52 @@ describe("installPiIntegration", () => {
     const updated = provider.models.find((m) => m.id === "glm-5.3");
     expect(updated?.compat).toEqual({ supportsDeveloperRole: true });
   });
+
+  it("pins forceAdaptiveThinking for claude* models the daemon marks mandatory", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-models-"));
+    const configPath = join(dir, "models.json");
+    await installPiIntegration(CONFIG, "key", makeIntegration(configPath), {
+      ...MOCK_DEPS,
+      callDaemon: async () => ({
+        output: {
+          models: [
+            {
+              id: "claude-opus-5.6",
+              name: "Anthropic: Claude Opus 5.6",
+              context_length: 1000000,
+              architecture: { input_modalities: ["text", "image"] },
+              reasoning: {
+                mandatory: true,
+                supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+                default_effort: "medium",
+              },
+            },
+            {
+              id: "claude-haiku-4.5",
+              name: "Anthropic: Claude Haiku 4.5",
+              context_length: 200000,
+              architecture: { input_modalities: ["text", "image"] },
+            },
+          ],
+        },
+      }),
+    });
+
+    const provider = await readProvider(configPath);
+    const opus = provider.models.find((m) => m.id === "claude-opus-5.6");
+    expect(opus?.compat).toEqual({ forceAdaptiveThinking: true });
+    expect(opus?.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: "low",
+      medium: "medium",
+      high: "high",
+      xhigh: "xhigh",
+      max: "max",
+    });
+    const haiku = provider.models.find((m) => m.id === "claude-haiku-4.5");
+    expect("compat" in haiku!).toBe(false);
+  });
 });
 
 const model = (over: Partial<RoutstrModel>): RoutstrModel => ({
@@ -473,6 +519,56 @@ describe("buildPiModelEntry", () => {
 
     expect(entry.api).toBe("anthropic-messages");
     expect("baseUrl" in entry).toBe(false);
+  });
+
+  it("pins forceAdaptiveThinking for claude* models with mandatory reasoning", () => {
+    const entry = buildPiModelEntry(
+      model({
+        id: "claude-opus-5.6",
+        reasoning: {
+          mandatory: true,
+          supported_efforts: ["max", "xhigh", "high", "medium", "low"],
+          default_effort: "medium",
+        },
+      }),
+    );
+
+    expect(entry.compat).toEqual({ forceAdaptiveThinking: true });
+  });
+
+  it("keeps curated compat keys when pinning forceAdaptiveThinking", () => {
+    const entry = buildPiModelEntry(
+      model({ id: "claude-opus-5.6", reasoning: { mandatory: true } }),
+      { id: "claude-opus-5.6", compat: { supportsTemperature: false } },
+    );
+
+    expect(entry.compat).toEqual({
+      supportsTemperature: false,
+      forceAdaptiveThinking: true,
+    });
+  });
+
+  it("leaves claude* compat alone unless reasoning is mandatory", () => {
+    for (const reasoning of [undefined, null, { mandatory: false }, {}]) {
+      const entry = buildPiModelEntry(
+        model({ id: "claude-haiku-4.5", reasoning }),
+      );
+      expect("compat" in entry).toBe(false);
+    }
+
+    const curated = buildPiModelEntry(
+      model({ id: "claude-haiku-4.5", reasoning: { mandatory: false } }),
+      { id: "claude-haiku-4.5", compat: { supportsTemperature: true } },
+    );
+    expect(curated.compat).toEqual({ supportsTemperature: true });
+  });
+
+  it("does not pin forceAdaptiveThinking on non-claude models", () => {
+    const entry = buildPiModelEntry(
+      model({ id: "glm-5.3", reasoning: { mandatory: true } }),
+    );
+
+    expect("compat" in entry).toBe(false);
   });
 });
 

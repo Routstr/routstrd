@@ -180,17 +180,41 @@ export function buildPiModelEntry(
   }
 
   // `compat` is never published by the daemon; it stays user-curated — except
-  // for deepseek* models, where the role spelling below is authoritative.
+  // where the model family or the daemon's capability metadata makes one key
+  // authoritative. Keep any other user-set keys.
+  const compat: Record<string, unknown> = { ...(previous?.compat ?? {}) };
   if (isDeepSeekModel(model.id)) {
     // DeepSeek-backed models reject the `developer` role (OpenAI's newer
     // spelling of `system`) on strict upstreams with a hard 400. Pi sends
     // `developer` for reasoning models on unrecognized providers because its
     // provider heuristics only see the local daemon URL and can't know
     // DeepSeek sits behind it — force the universally-accepted `system`
-    // spelling for every deepseek* model, keeping any other user-set keys.
-    entry.compat = { ...(previous?.compat ?? {}), supportsDeveloperRole: false };
-  } else if (previous?.compat !== undefined) {
-    entry.compat = previous.compat;
+    // spelling for every deepseek* model.
+    compat.supportsDeveloperRole = false;
+  }
+  if (isClaudeModel(model.id) && model.reasoning?.mandatory === true) {
+    // A Claude model whose reasoning is `mandatory` rejects budget-based
+    // thinking: upstream answers 400 "This model requires adaptive thinking.
+    // Use output_config.effort to control reasoning." Pi only requests
+    // `thinking: {type: "adaptive"}` with `output_config.effort` (and skips
+    // the legacy interleaved-thinking beta header) when this compat flag is
+    // set; otherwise it sends the legacy `thinking: {type: "enabled",
+    // budget_tokens}` shape.
+    //
+    // Assumption: `mandatory` means "reasoning cannot be disabled", not
+    // "adaptive thinking is required". It is used as the trigger because
+    // today's OpenRouter catalog marks exactly the adaptive-only Claude
+    // models mandatory (opus-5.6, sonnet-5.6, fable-5.2). Other models Pi
+    // drives with adaptive thinking (opus-4.6–4.8, opus-5, sonnet-4.6/5,
+    // haiku-5/5.5) publish `mandatory: false` alongside a supported_efforts
+    // allowlist and still get the legacy budget shape from this entry. If
+    // one of those ever answers "requires adaptive thinking" on a node,
+    // widen this to any claude* model with a published `supported_efforts`
+    // allowlist (or Pi's adaptive family list) instead of mandatory alone.
+    compat.forceAdaptiveThinking = true;
+  }
+  if (Object.keys(compat).length > 0) {
+    entry.compat = compat;
   }
 
   // Model overrides win over provider compat in Pi: keep this managed policy
